@@ -374,9 +374,8 @@ typedef struct
   // TODO: Evaluate what is best left in internal memory for performance reasons (for the few that could fit)
   u8 vram[1024 * 96];
   u8 ewram[(1024 * 256) << SMC_DETECTION];
-  // iwram is NOT here: it is the hottest buffer of the lot (the GBA's fast RAM,
-  // hit every few instructions) and the smallest, so the frontend allocates it
-  // separately and tries to place it in internal RAM. See main.c.
+  // iwram: a static array in internal RAM (cpu.cpp) -- the game's stack and
+  // its fastest code live there, PSRAM made every push/pop a cache risk
   // u8 *memory_map_read[8 * 1024];
   u8 gamepak_backup[1024 * 128];
   // There's also stuff from video.cpp to consider:
@@ -388,10 +387,9 @@ typedef struct
 #define IWRAM_BYTES ((1024 * 32) << SMC_DETECTION)
 
 extern gbsp_memory_t *gbsp_memory;
-extern u8 *iwram_ptr; // allocated by the frontend, internal RAM when possible
 #define vram gbsp_memory->vram
 #define ewram gbsp_memory->ewram
-#define iwram iwram_ptr
+#define iwram_ptr ((u8 *)iwram)  /* static, internal RAM (xtensa_stub.c / cpu.cpp) */
 // #define memory_map_read gbsp_memory->memory_map_read
 #define gamepak_backup gbsp_memory->gamepak_backup
 #endif

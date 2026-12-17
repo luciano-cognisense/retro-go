@@ -23,90 +23,118 @@
 const u8 *state_mem_read_ptr;
 u8 *state_mem_write_ptr;
 
-bool bson_contains_key(const u8 *srcp, const char *key, u8 keytype)
+/* Bounds are checked before following lengths or copying values. State files
+ * may be damaged; parsing must never trust a string terminator or array count. */
+typedef struct { const u8 *key, *value, *next; unsigned keylen; u8 type; } bson_element;
+static bool document_end(const u8 *src, const u8 **end)
 {
-  unsigned keyl = strlen(key) + 1;
-  unsigned doclen = bson_read_u32(srcp);
-  const u8* p = &srcp[4];
-  while (*p != 0 && (p - srcp) < doclen) {
-    u8 tp = *p;
-    unsigned tlen = strlen((char*)&p[1]) + 1;
-    if (keyl == tlen && !memcmp(key, &p[1], tlen))
-      return tp == keytype;  // Found it, check type
-    p += 1 + tlen;
-    if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR)
-      p += bson_read_u32(p);
-    else if (tp == BSON_TYPE_BIN)
-      p += bson_read_u32(p) + 1 + 4;
-    else if (tp == BSON_TYPE_INT32)
-      p += 4;
-  }
-  return false;
+  if (!src) return false;
+  u32 n = bson_read_u32(src);
+  if (n < 5 || n > GBA_STATE_MEM_SIZE || src[n - 1] != 0) return false;
+  *end = src + n;
+  return true;
 }
-
-const u8* bson_find_key(const u8 *srcp, const char *key)
+static bool read_element(const u8 *p, const u8 *end, bson_element *e)
 {
-  unsigned keyl = strlen(key) + 1;
-  unsigned doclen = bson_read_u32(srcp);
-  const u8* p = &srcp[4];
-  while (*p != 0 && (p - srcp) < doclen) {
-    u8 tp = *p;
-    unsigned tlen = strlen((char*)&p[1]) + 1;
-    if (keyl == tlen && !memcmp(key, &p[1], tlen))
-      return &p[tlen + 1];
-    p += 1 + tlen;
-    if (tp == BSON_TYPE_DOC || tp == BSON_TYPE_ARR)
-      p += bson_read_u32(p);
-    else if (tp == BSON_TYPE_BIN)
-      p += bson_read_u32(p) + 1 + 4;
-    else if (tp == BSON_TYPE_INT32)
-      p += 4;
+  if (p >= end - 1 || !*p) return false;
+  e->type = *p++;
+  e->key = p;
+  const u8 *nul = memchr(p, 0, end - 1 - p);
+  if (!nul) return false;
+  e->keylen = (unsigned)(nul - p);
+  e->value = p = nul + 1;
+  size_t left = end - 1 - p, n;
+  switch (e->type) {
+    case BSON_TYPE_INT32:
+      n = 4; break;
+    case BSON_TYPE_DOC: case BSON_TYPE_ARR:
+      if (left < 4) return false;
+      n = bson_read_u32(p);
+      if (n < 5 || n > left || p[n - 1]) return false;
+      break;
+    case BSON_TYPE_BIN: case BSON_TYPE_STR:
+      if (left < 4) return false;
+      n = bson_read_u32(p);
+      if (e->type == BSON_TYPE_BIN) {
+        if (left < 5 || n > left - 5 || p[4] != 0) return false;
+        n += 5;
+      } else {
+        if (!n || n > left - 4 || p[4 + n - 1]) return false;
+        n += 4;
+      }
+      break;
+    default: return false;
+  }
+  if (n > left) return false;
+  e->next = p + n;
+  return true;
+}
+static bool valid_document(const u8 *src, size_t available, unsigned depth)
+{
+  if (available < 5 || depth > 16) return false;
+  u32 n = bson_read_u32(src);
+  if (n > available) return false;
+  const u8 *end;
+  if (!document_end(src, &end)) return false;
+  const u8 *p = src + 4;
+  while (p < end - 1) {
+    bson_element e;
+    if (!read_element(p, end, &e)) return false;
+    if ((e.type == BSON_TYPE_DOC || e.type == BSON_TYPE_ARR) &&
+        !valid_document(e.value, e.next - e.value, depth + 1)) return false;
+    p = e.next;
+  }
+  return p == end - 1;
+}
+static const u8 *find_typed(const u8 *src, const char *key, u8 type)
+{
+  const u8 *end;
+  if (!key || !document_end(src, &end)) return NULL;
+  size_t keylen = strlen(key);
+  const u8 *p = src + 4;
+  while (p < end - 1) {
+    bson_element e;
+    if (!read_element(p, end, &e)) return NULL;
+    if (keylen == e.keylen && !memcmp(key, e.key, keylen)) return e.type == type ? e.value : NULL;
+    p = e.next;
   }
   return NULL;
 }
-
-bool bson_read_int32(const u8 *srcp, const char *key, u32* value)
+bool bson_contains_key(const u8 *src, const char *key, u8 type)
 {
-  const u8* p = srcp ? bson_find_key(srcp, key) : NULL;
-  if (!p)
-    return false;
-  *value = bson_read_u32(p);
+  return find_typed(src, key, type) != NULL;
+}
+/* Core callers use this lookup for nested documents only. */
+const u8 *bson_find_key(const u8 *src, const char *key)
+{
+  return find_typed(src, key, BSON_TYPE_DOC);
+}
+bool bson_read_int32(const u8 *src, const char *key, u32 *value)
+{
+  const u8 *p = find_typed(src, key, BSON_TYPE_INT32);
+  if (!p) return false;
+  if (value) *value = bson_read_u32(p);
   return true;
 }
-
-bool bson_read_int32_array(const u8 *srcp, const char *key, u32* value, unsigned cnt)
+bool bson_read_int32_array(const u8 *src, const char *key, u32 *value, unsigned count)
 {
-  const u8* p = srcp ? bson_find_key(srcp, key) : NULL;
-  if (p) {
-    unsigned arrsz = bson_read_u32(p);
-    p += 4;
-    if (arrsz < 5)
-      return false;
-    arrsz = (arrsz - 5) >> 3;
-    while (arrsz--) {
-      p += 4;   // type and name
-      *value++ = bson_read_u32(p);
-      p += 4;   // value
-    }
-    return true;
-  }
-  *value = bson_read_u32(p);
-  return false;
+  const u8 *p = find_typed(src, key, BSON_TYPE_ARR);
+  if (!p || count > (GBA_STATE_MEM_SIZE - 5) / 8 || bson_read_u32(p) != 5 + count * 8) return false;
+  /* Validate every element before touching the destination. */
+  const u8 *element = p + 4;
+  for (unsigned i = 0; i < count; i++, element += 8)
+    if (element[0] != BSON_TYPE_INT32 || element[1] != '0' + i / 10 ||
+        element[2] != '0' + i % 10 || element[3]) return false;
+  if (p[4 + count * 8]) return false;
+  if (value) for (unsigned i = 0; i < count; i++) value[i] = bson_read_u32((&p[8 + i * 8]));
+  return true;
 }
-
-bool bson_read_bytes(const u8 *srcp, const char *key, void* buffer, unsigned cnt)
+bool bson_read_bytes(const u8 *src, const char *key, void *buffer, unsigned count)
 {
-  const u8* p = srcp ? bson_find_key(srcp, key) : NULL;
-  if (p) {
-    unsigned bufsz = bson_read_u32(p);
-    if (bufsz != cnt)
-      return false;
-
-    // Skip byte array type and size
-    memcpy(buffer, &p[5], cnt);
-    return true;
-  }
-  return false;
+  const u8 *p = find_typed(src, key, BSON_TYPE_BIN);
+  if (!p || bson_read_u32(p) != count) return false;
+  if (buffer) memcpy(buffer, p + 5, count);
+  return true;
 }
 
 bool gba_load_state(const void* src)
@@ -115,8 +143,9 @@ bool gba_load_state(const void* src)
   GBSP_RENDER_STATE_RESET();
   u32 i, tmp;
   u8* srcptr = (u8*)src;
+  if (!src) return false;
   u32 docsize = bson_read_u32(srcptr);
-  if (docsize != GBA_STATE_MEM_SIZE)
+  if (docsize != GBA_STATE_MEM_SIZE || !valid_document(srcptr, GBA_STATE_MEM_SIZE, 0))
     return false;
 
   if (!bson_read_int32(srcptr, "info-magic", &tmp) || tmp != GBA_STATE_MAGIC)
@@ -158,6 +187,16 @@ bool gba_load_state(const void* src)
 
   instruction_count = 0;
   reg[OAM_UPDATED] = 1;
+#ifdef RETRO_GO
+  {
+    extern u8 gbsp_pal_dirty;   /* video.cpp: the renderer's palette copy */
+    gbsp_pal_dirty = 1;
+#if defined(XTENSA_ARCH) && defined(ESP_PLATFORM)
+    extern void gbsp_vram_mark_all(void);   /* video.cpp: the renderer's VRAM copy */
+    gbsp_vram_mark_all();
+#endif
+  }
+#endif
 
   return true;
 }

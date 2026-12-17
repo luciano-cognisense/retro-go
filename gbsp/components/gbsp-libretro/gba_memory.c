@@ -386,10 +386,6 @@ const u8 *bios_rom = open_gba_bios_rom; // [1024 * 16];
 #ifndef RETRO_GO
 // Up to 128kb, store SRAM, flash ROM, or EEPROM here.
 u8 gamepak_backup[1024 * 128];
-#else
-// Points at the 32KB of GBA internal work RAM. Allocated by the frontend so it
-// can ask for internal RAM; see gba_memory.h and gbsp/main/main.c.
-u8 *iwram_ptr = NULL;
 #endif
 
 u32 dma_bus_val;
@@ -467,6 +463,10 @@ static inline u32 gamepak_rb_take(unsigned idx)
 // pages from, so there's no slowdown with opening and closing the file
 // a lot.
 FILE *gamepak_file_large = NULL;
+/* set by the front end: its own read of ROM data from the file (on the ESP32 a
+   plain fread into PSRAM is one 512-byte sector per SD command); NULL = fread */
+size_t (*gamepak_fread)(void *buffer, size_t length, FILE *fp);
+#define GAMEPAK_FREAD(buf, n, fp) (gamepak_fread ? gamepak_fread((buf), (n), (fp)) : fread((buf), 1, (n), (fp)))
 
 #ifdef CONFIG_GBSP_ROM_BOUNCE_READ
 #include <unistd.h>
@@ -621,7 +621,27 @@ u8 read_backup(u32 address)
 // 14bit address DMAs are made (this is done in the DMA handler).
 
 u32 eeprom_size = EEPROM_512_BYTE;
+#ifdef EETRACE
+/* Optional EEPROM trace output for diagnosing save-device behavior. */
+#include <stdio.h>
+#define EETRACE_MAX 20000
+static int eetrace_n;
+int eet_frame;   /* optional frame number supplied by a diagnostic caller */
+#define EET(...) do { if (eetrace_n < EETRACE_MAX) { eetrace_n++; printf("EET f%d ", eet_frame); printf(__VA_ARGS__); } } while (0)
+#define EET8(what, a) EET("%s %04x: %02x %02x %02x %02x %02x %02x %02x %02x\n", what, (unsigned)(a), \
+    gamepak_backup[(a)], gamepak_backup[(a)+1], gamepak_backup[(a)+2], gamepak_backup[(a)+3], \
+    gamepak_backup[(a)+4], gamepak_backup[(a)+5], gamepak_backup[(a)+6], gamepak_backup[(a)+7])
+#else
+#define EET(...) do { } while (0)
+#define EET8(what, a) do { } while (0)
+#endif
 u32 eeprom_mode = EEPROM_BASE_MODE;
+/* After a write a real EEPROM is busy for ~6 ms and reads 0 until it is done
+   (mGBA: EEPROM_SETTLE_CYCLES). gpSP answered "ready" at once. eeprom_busy_reads
+   is how many reads answer "busy" after each write; 0 keeps gpSP's behaviour
+   eeprom_busy_reads controls how many reads answer "busy" after each write. */
+u32 eeprom_busy_reads = 0;
+static u32 eeprom_busy_left = 0;
 u32 eeprom_address = 0;
 u32 eeprom_counter = 0;
 
@@ -664,6 +684,8 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
 
         eeprom_address <<= 3;   // EEPROM accessed in blocks of 8 bytes
 
+        EET("%s addr %04x size %s pc %08x\n", eeprom_mode == EEPROM_ADDRESS_MODE ? "READ " : "WRITE",
+            (unsigned)eeprom_address, eeprom_size == EEPROM_512_BYTE ? "512B" : "8KB", (unsigned)reg[REG_PC]);
         if(eeprom_mode == EEPROM_ADDRESS_MODE)
           eeprom_mode = EEPROM_ADDRESS_FOOTER_MODE;
         else
@@ -692,7 +714,12 @@ void function_cc write_eeprom(u32 unused_address, u32 value)
       if(eeprom_mode == EEPROM_ADDRESS_FOOTER_MODE)
         eeprom_mode = EEPROM_READ_HEADER_MODE;
       else
+      {
         eeprom_mode = EEPROM_BASE_MODE;
+        eeprom_busy_left = eeprom_busy_reads;
+        EET8("WDATA", eeprom_address);
+        EET("WRITE done, busy for %u reads pc %08x\n", (unsigned)eeprom_busy_left, (unsigned)reg[REG_PC]);
+      }
       break;
 
     default:
@@ -748,6 +775,11 @@ u32 function_cc read_eeprom(void)
   {
     case EEPROM_BASE_MODE:
       value = 1;
+      if (eeprom_busy_left)
+      {
+        eeprom_busy_left--;
+        value = 0;
+      }
       break;
 
     case EEPROM_READ_MODE:
@@ -756,6 +788,7 @@ u32 function_cc read_eeprom(void)
       eeprom_counter++;
       if(eeprom_counter == 64)
       {
+        EET8("RDATA", eeprom_address);
         eeprom_counter = 0;
         eeprom_mode = EEPROM_BASE_MODE;
       }
@@ -897,6 +930,9 @@ static cpu_alert_type trigger_dma(u32 dma_number, u32 value)
         if((dma_number == 3) && ((dst_address >> 24) == 0x0D) &&
          ((length & 0x1F) == 17))
           eeprom_size = EEPROM_8_KBYTE;
+        if((dma_number == 3) && (((dst_address >> 24) == 0x0D) || ((src_address >> 24) == 0x0D)))
+          EET("DMA3 %s len %u size %s pc %08x\n", (dst_address >> 24) == 0x0D ? "to  " : "from",
+              (unsigned)length, eeprom_size == EEPROM_512_BYTE ? "512B" : "8KB", (unsigned)reg[REG_PC]);
 
         if(dma_number < 3)
           length &= 0x3FFF;
@@ -1153,8 +1189,16 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
   return allow | alhigh;
 }
 
+#ifdef RETRO_GO
+extern u8 gbsp_pal_dirty;   /* video.cpp: the renderer copies the palette */
+#define gbsp_pal_mark() gbsp_pal_dirty = 1
+#else
+#define gbsp_pal_mark()
+#endif
+
 #define write_palette8(address, value)                                        \
 {                                                                             \
+  gbsp_pal_mark();                                                            \
   u32 aladdr = address & ~1U;                                                 \
   u16 val16 = (value << 8) | value;                                           \
   address16(palette_ram, aladdr) = eswap16(val16);                            \
@@ -1163,6 +1207,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 
 #define write_palette16(address, value)                                       \
 {                                                                             \
+  gbsp_pal_mark();                                                            \
   u32 palette_address = address;                                              \
   address16(palette_ram, palette_address) = eswap16(value);                   \
   value = convert_palette(value);                                             \
@@ -1171,6 +1216,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 
 #define write_palette32(address, value)                                       \
 {                                                                             \
+  gbsp_pal_mark();                                                            \
   u32 palette_address = address;                                              \
   u32 value_high = value >> 16;                                               \
   u32 value_low = value & 0xFFFF;                                             \
@@ -1558,6 +1604,65 @@ void function_cc write_gpio(u32 address, u32 value) {
 #define write_gpio16()                                                        \
   write_gpio(address & 0xFF, value)                                           \
 
+#ifdef RETRO_GO
+/* video.cpp: core 1 draws lines late; before VRAM changes, the lines already
+   emulated are drawn with the old contents (OAM, palette: per-line copies) */
+extern volatile u32 gbsp_rq, gbsp_rd;
+extern u8 gbsp_pal_dirty;
+void gbsp_render_sync(void);
+#ifdef GBAPROF
+/* why core 0 waited (video.cpp, GBAWAIT line): 1/2 CPU VRAM BG/OBJ, 3/4 DMA VRAM BG/OBJ */
+extern u32 gbsp_sync_src;
+#define GBSP_SYNC_SRC(v) (gbsp_sync_src = (v))
+#else
+#define GBSP_SYNC_SRC(v) ((void)0)
+#endif
+#if defined(XTENSA_ARCH) && defined(ESP_PLATFORM)
+/* video.cpp (GBSP_RVRAM): the renderer has its own VRAM copy; writes mark
+   the 1 KB pages (offset already folded to 0..0x17FFF) */
+extern u32 gbsp_vram_dirty[3];
+extern u8 gbsp_vram_dirty_any;
+#define gbsp_vram_mark(off)                                                  \
+  (gbsp_vram_dirty[(off) >> 15] |= 1u << (((off) >> 10) & 31), gbsp_vram_dirty_any = 1)
+static void gbsp_vram_mark_range(u32 a, u32 b)   /* GBA addresses, a <= b */
+{
+  if (b - a >= 0x18000)
+  {
+    gbsp_vram_dirty[0] = gbsp_vram_dirty[1] = gbsp_vram_dirty[2] = 0xFFFFFFFF;
+    gbsp_vram_dirty_any = 1;
+    return;
+  }
+  for (u32 o = a & ~0x3FFu; o <= b; o += 0x400)
+  {
+    u32 f = o & 0x1FFFF;
+    if (f >= 0x18000)
+      f -= 0x8000;
+    gbsp_vram_mark(f);
+  }
+}
+#define VRAM_WRITE_BEFORE()
+#define VRAM_WRITE_AFTER(off) gbsp_vram_mark(off)
+#else
+#define VRAM_WRITE_BEFORE() video_write_sync(1)
+#define VRAM_WRITE_AFTER(off)
+#endif
+#ifdef ESP_PLATFORM
+#define video_write_sync(r) do { if (gbsp_rq != gbsp_rd) gbsp_render_sync(); } while (0)
+#else
+extern u32 gbsp_sync_region;
+#define video_write_sync(r) do { if (gbsp_rq != gbsp_rd) { gbsp_sync_region = r; gbsp_render_sync(); } } while (0)
+#endif
+#else
+#define video_write_sync(r)
+#endif
+#ifndef GBSP_SYNC_SRC
+#define GBSP_SYNC_SRC(v) ((void)0)
+#endif
+#ifndef VRAM_WRITE_BEFORE
+#define VRAM_WRITE_BEFORE() video_write_sync(1)
+#define VRAM_WRITE_AFTER(off)
+#endif
+
 #define write_gpio32()                                                        \
 
 #define write_memory(type)                                                    \
@@ -1585,9 +1690,12 @@ void function_cc write_gpio(u32 address, u32 value) {
                                                                               \
     case 0x06:                                                                \
       /* VRAM */                                                              \
+      GBSP_SYNC_SRC((address & 0x10000) ? 2 : 1);                             \
+      VRAM_WRITE_BEFORE();                                                    \
       address &= 0x1FFFF;                                                     \
       if(address >= 0x18000)                                                  \
         address -= 0x8000;                                                    \
+      VRAM_WRITE_AFTER(address);                                              \
                                                                               \
       GBSP_RENDER_BARRIER();                                                  \
       write_vram##type();                                                     \
@@ -2228,14 +2336,17 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   dma_region_type dst_reg0 = dma_region_map[dst_ptr >> 24];
   dma_region_type dst_reg1 = dma_region_map[dst_end >> 24];
 
-#if GBSP_RENDER_ASYNC_ACTIVE
-  // Palette, VRAM and OAM belong to a pending scanline job (I/O goes through
-  // write_io_register16(), which has its own barrier). Test the whole interval
-  // the transfer touches, not dst_end: that one is computed in u32 with a
-  // negative stride and only looks at the two ends.
-  if (gbsp_render_dma_touches_video(dst_ptr, dmach->length, tfsizes,
-                                    dma_stride[dmach->dest_direction]))
-    GBSP_RENDER_BARRIER();
+#ifdef RETRO_GO
+  /* only VRAM: the renderer reads per-line copies of OAM and palette */
+  if (dst_reg0 == DMA_REGION_VRAM || dst_reg1 == DMA_REGION_VRAM)
+  {
+#if defined(XTENSA_ARCH) && defined(ESP_PLATFORM)
+    gbsp_vram_mark_range(MIN(dst_ptr, dst_end), MAX(dst_ptr, dst_end));
+#else
+    GBSP_SYNC_SRC((dst_ptr & 0x10000) ? 4 : 3);
+    video_write_sync(1);
+#endif
+  }
 #endif
 
   if (src_reg0 == src_reg1 && dst_reg0 == dst_reg1)
@@ -2567,13 +2678,13 @@ bool memory_check_savestate(const u8 *src)
   if (!memdoc || !bakdoc || !dmadoc)
     return false;
 
-  // Check memory buffers (TODO: check sizes!)
-  if (!bson_contains_key(memdoc, "iwram", BSON_TYPE_BIN) ||
-      !bson_contains_key(memdoc, "ewram", BSON_TYPE_BIN) ||
-      !bson_contains_key(memdoc, "vram", BSON_TYPE_BIN) ||
-      !bson_contains_key(memdoc, "oamram", BSON_TYPE_BIN) ||
-      !bson_contains_key(memdoc, "palram", BSON_TYPE_BIN) ||
-      !bson_contains_key(memdoc, "ioregs", BSON_TYPE_BIN) ||
+  // Validate every memory length before applying any state.
+  if (!bson_read_bytes(memdoc, "iwram", NULL, 0x8000) ||
+      !bson_read_bytes(memdoc, "ewram", NULL, 0x40000) ||
+      !bson_read_bytes(memdoc, "vram", NULL, sizeof(vram)) ||
+      !bson_read_bytes(memdoc, "oamram", NULL, sizeof(oam_ram)) ||
+      !bson_read_bytes(memdoc, "palram", NULL, sizeof(palette_ram)) ||
+      !bson_read_bytes(memdoc, "ioregs", NULL, sizeof(io_registers)) ||
       !bson_contains_key(memdoc, "dma-bus", BSON_TYPE_INT32))
      return false;
 
@@ -2582,9 +2693,9 @@ bool memory_check_savestate(const u8 *src)
     if (!bson_contains_key(bakdoc, vars32[i], BSON_TYPE_INT32))
       return false;
 
-  if (!bson_contains_key(bakdoc, "backup-data", BSON_TYPE_BIN) ||
-      !bson_contains_key(bakdoc, "gpio-regs", BSON_TYPE_BIN) ||
-      !bson_contains_key(bakdoc, "rtc-data-words", BSON_TYPE_ARR))
+  if (!bson_read_bytes(bakdoc, "backup-data", NULL, sizeof(gamepak_backup)) ||
+      !bson_read_bytes(bakdoc, "gpio-regs", NULL, sizeof(gpio_regs)) ||
+      !bson_read_int32_array(bakdoc, "rtc-data-words", NULL, 2))
       return false;
 
   for (i = 0; i < DMA_CHAN_CNT; i++)
@@ -2594,8 +2705,8 @@ bool memory_check_savestate(const u8 *src)
     if (!dmastr)
       return false;
 
-    for (i = 0; i < sizeof(dmavars32)/sizeof(dmavars32[0]); i++)
-      if (!bson_contains_key(dmastr, dmavars32[i], BSON_TYPE_INT32))
+    for (unsigned j = 0; j < sizeof(dmavars32)/sizeof(dmavars32[0]); j++)
+      if (!bson_contains_key(dmastr, dmavars32[j], BSON_TYPE_INT32))
         return false;
   }
   return true;
@@ -2743,6 +2854,9 @@ unsigned memory_write_savestate(u8 *dst)
 
   return (unsigned int)(dst - startp);
 }
+
+/* set by the front end: the share of the ROM read so far, for a loading display */
+void (*gamepak_load_progress)(int percent);
 
 static s32 load_gamepak_raw(const char *name)
 {

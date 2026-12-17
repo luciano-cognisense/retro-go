@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+set(EXTRA_COMPONENT_DIRS "${CMAKE_SOURCE_DIR}/stub" "$ENV{GBSP_TREE}/gbsp/components")
+set(COMPONENTS main retro-go gbsp-libretro xjit esp_mm esp_psram bootloader esptool_py)
+macro(rg_setup_compile_options)
+  component_compile_options(-DRETRO_GO=1 -fjump-tables -ftree-switch-conversion ${ARGV})
+endmacro()
+project(bench)

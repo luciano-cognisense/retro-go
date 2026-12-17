@@ -13,6 +13,21 @@
 #include "../components/gbsp-libretro/read_path.h"
 #include "../components/gbsp-libretro/register_list.h"
 #include "../components/gbsp-libretro/render_async.h"
+#include "../components/gbsp-libretro/cpu.h"
+#include "xjit_exec.h"
+
+// Xtensa dynarec (components/gbsp-libretro/xtensa). Translated code lives in
+// PSRAM and is fetched through a second, executable mapping of the same pages.
+extern u32 xt_exec_delta;      // instruction address - data address
+extern int xt_give_up;         // the game rewrites its own code nonstop: interpret it
+extern int gbsp_render_core1;  // line renderer running on core 1 (video.cpp)
+void gbsp_render_start(void);
+void gbsp_rvram_alloc(void);
+static xj_exec_t jitCache;
+int dynarec_enable = 1; // savestate.c: flush the translations after a load
+// video.cpp calls this mid-frame so a frontend that drops frames can present a
+// late one. rg_display_submit() already queues, so there is nothing to poll.
+void gbsp_display_poll(void) {}
 
 // Profile header field, present only when the option is compiled in, so the
 // header of a build without it stays byte-for-byte what it was.
@@ -634,13 +649,16 @@ static void profile_flush(void)
         fprintf(fp, "\n=== gbsp %s | %s | iwram %s | fb %s | cache de ROM %dMB"
                     " | RAM interna no boot: %dKB livre, maior bloco %dKB"
                     " | config compilada: dcache %dKB | psram %dMHz | fast_ram %d (%s) | memstats %d | compact_reads %d | sparse_regs %d | cpu_rodata_dram %d" RENDER_CORE1_FMT AUDIO_TRANSITION_FMT AUDIO_LIVE_RATE_FMT
-                    " | carga da ROM %d ms" ROM_BOUNCE_FMT ROM_CACHE_TAIL_FMT ROM_CACHE_LAZY_FMT " ===\n",
+                    " | dynarec xtensa %dKB, render_core1 %d, interna livre %dKB (bloco %dKB) | carga da ROM %d ms" ROM_BOUNCE_FMT ROM_CACHE_TAIL_FMT ROM_CACHE_LAZY_FMT " ===\n",
                 app->version ? app->version : "?",
                 app->romPath ? rg_basename(app->romPath) : "?",
                 ((u32)iwram_ptr >> 24) == 0x3c ? "PSRAM" : "interna",
                 ((u32)currentUpdate->data >> 24) == 0x3c ? "PSRAM" : "interna",
                 (int)gamepak_buffer_count, internalFreeKB, internalBlockKB,
                 (int)RG_DCACHE_KB, (int)RG_PSRAM_MHZ, GBSP_FAST_RAM_WRITES_ACTIVE, GBSP_FAST_RAM_WRITES_IMPL, GBSP_MEMORY_PROFILE_ACTIVE, GBSP_COMPACT_READS_ACTIVE, GBSP_SPARSE_REGISTERS_ACTIVE, GBSP_CPU_RODATA_DRAM_ACTIVE RENDER_CORE1_ARG,
+                (int)(jitCache.size / 1024), gbsp_render_core1,
+                (int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                (int)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
                 romLoadMs ROM_BOUNCE_ARG ROM_CACHE_TAIL_ARG);
         profileHeaderWritten = true;
     }
@@ -837,6 +855,7 @@ static bool load_state_handler(const char *filename)
     void *owned = (buffer == stateBuffer) ? NULL : buffer;
     bool success = rg_storage_read_file(filename, &buffer, &buffer_len, RG_FILE_USER_BUFFER)
                     && gba_load_state(buffer);
+    xt_give_up = 0;
     free(owned);
 
     if (!success)
@@ -862,6 +881,7 @@ static bool reset_handler(bool hard)
     if (gamepak_backup_dirty) // the backup survives reset_gba(), don't lose it
         sram_save();
     reset_gba();
+    xt_give_up = 0; // the reset game gets the dynarec back
     return true;
 }
 
@@ -1027,7 +1047,9 @@ static void options_handler(rg_gui_option_t *dest)
     *dest++ = (rg_gui_option_t)RG_DIALOG_END;
 }
 
-// Claim iwram before anything else in this app runs. Measured after
+// With the dynarec iwram is a static array (64KB with the self-modifying code
+// tags), so there is nothing left to claim here: this only records the heap.
+// History: claim iwram before anything else in this app runs. Measured after
 // rg_system_init(), the largest contiguous internal block is 31KB -- one
 // kilobyte short of the 32KB iwram needs, with 112KB internal still free but
 // fragmented. Before it, the heap has not been carved up by the system's tasks,
@@ -1037,7 +1059,6 @@ static void claim_iwram(void)
 {
     internalFreeKB = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
     internalBlockKB = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024;
-    iwram_ptr = heap_caps_calloc(1, IWRAM_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
 void app_main(void)
@@ -1070,15 +1091,6 @@ void app_main(void)
     if (!rg_storage_mkdir(rg_dirname(sramFile)))
         RG_LOGE("Unable to create SRAM folder...");
 
-    // iwram in PSRAM is the fallback, not the plan: claim_iwram() above already
-    // tried internal RAM before anything else in this app ran.
-    if (!iwram_ptr)
-    {
-        RG_LOGW("No internal RAM for iwram (%dKB free, largest block %dKB), using PSRAM",
-                internalFreeKB, internalBlockKB);
-        iwram_ptr = rg_alloc(IWRAM_BYTES, MEM_ANY);
-    }
-
     updates[0] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_FAST);
     updates[0]->height = GBA_SCREEN_HEIGHT;
     // updates[1] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_FAST);
@@ -1097,6 +1109,16 @@ void app_main(void)
     stateBuffer = rg_alloc(GBA_STATE_MEM_SIZE, MEM_SLOW | MEM_NOPANIC);
     if (!stateBuffer)
         RG_LOGE("Could not reserve the save state buffer, save states may fail!");
+
+    // Same rule for the translation caches and the renderer's own VRAM copy.
+    const size_t jitSize = ROM_TRANSLATION_CACHE_SIZE + RAM_TRANSLATION_CACHE_SIZE;
+    if (!xj_exec_alloc_psram(&jitCache, jitSize))
+        RG_PANIC("No memory for the dynarec caches");
+    rom_translation_cache = rom_translation_ptr = jitCache.data;
+    ram_translation_cache = ram_translation_ptr = jitCache.data + ROM_TRANSLATION_CACHE_SIZE;
+    xt_exec_delta = jitCache.exec - (u32)(uintptr_t)jitCache.data;
+    gbsp_rvram_alloc();
+    gbsp_render_start();
 
     libretro_supports_bitmasks = true;
     retro_set_input_state(input_cb);
@@ -1175,7 +1197,10 @@ void app_main(void)
         clear_gamepak_stickybits();
         const int64_t afterInput = rg_system_timer();
 
-        execute_arm(execute_cycles);
+        if (xt_give_up)
+            execute_arm(execute_cycles);
+        else
+            execute_arm_translate(execute_cycles);
         // RG_TIMER_LAP("execute_arm");
         const int64_t afterEmu = rg_system_timer();
 

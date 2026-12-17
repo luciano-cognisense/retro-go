@@ -53,7 +53,7 @@ void sound_timer_queue32(u32 channel, u32 value)
 }
 
 
-unsigned sound_timer(fixed8_24 frequency_step, u32 channel)
+XT_HOT unsigned sound_timer(fixed8_24 frequency_step, u32 channel)
 {
   int ret = 0;
   u32 sample_status = DIRECT_SOUND_INACTIVE;
@@ -614,7 +614,7 @@ bool sound_check_savestate(const u8 *src)
   for (i = 0; i < sizeof(gvars)/sizeof(gvars[0]); i++)
     if (!bson_contains_key(snddoc, gvars[i], BSON_TYPE_INT32))
       return false;
-  if (!bson_contains_key(snddoc, "wav-samples", BSON_TYPE_BIN))
+  if (!bson_read_bytes(snddoc, "wav-samples", NULL, sizeof(wave_samples)))
     return false;
 
 
@@ -625,11 +625,11 @@ bool sound_check_savestate(const u8 *src)
     if (!sndchan)
       return false;
 
-    for (i = 0; i < sizeof(dsvars)/sizeof(dsvars[0]); i++)
-      if (!bson_contains_key(sndchan, dsvars[i], BSON_TYPE_INT32))
+    for (unsigned j = 0; j < sizeof(dsvars)/sizeof(dsvars[0]); j++)
+      if (!bson_contains_key(sndchan, dsvars[j], BSON_TYPE_INT32))
         return false;
 
-    if (!bson_contains_key(sndchan, "fifo-bytes", BSON_TYPE_BIN))
+    if (!bson_read_bytes(sndchan, "fifo-bytes", NULL, sizeof(direct_sound_channel[0].fifo)))
       return false;
   }
 
@@ -640,8 +640,8 @@ bool sound_check_savestate(const u8 *src)
     if (!sndchan)
       return false;
 
-    for (i = 0; i < sizeof(gsvars)/sizeof(gsvars[0]); i++)
-      if (!bson_contains_key(sndchan, gsvars[i], BSON_TYPE_INT32))
+    for (unsigned j = 0; j < sizeof(gsvars)/sizeof(gsvars[0]); j++)
+      if (!bson_contains_key(sndchan, gsvars[j], BSON_TYPE_INT32))
         return false;
   }
 

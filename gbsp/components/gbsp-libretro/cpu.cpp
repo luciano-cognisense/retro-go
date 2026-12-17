@@ -20,20 +20,7 @@
 extern "C" {
   #include "common.h"
   #include "cpu_instrument.h"
-  #include "cpsr_sync.h"
-  #include "fetch_path.h"
-  #include "ram_store.h"
-  #include "read_path.h"
-  #include "register_list.h"
 }
-
-/* Every access to the emulated PC goes through PCR (read) and PCW (write).
- * By default they are reg[REG_PC] itself; with CONFIG_GBSP_THUMB_RESIDENT_PC
- * the Thumb loop of execute_arm() redefines them to a local copy kept in a
- * register (see there). PC_RELOAD() refreshes that copy from reg[]. */
-#define PCR (reg[REG_PC])
-#define PCW(x) (reg[REG_PC] = (x))
-#define PC_RELOAD() ((void)0)
 
 const u8 bit_count[256] =
 {
@@ -254,7 +241,7 @@ const u8 bit_count[256] =
                      ((unsigned)src_b < (unsigned)src_a);                     \
 
 #define calculate_v_flag_sub(dest, src_a, src_b)                              \
-  v_flag = (((src_a ^ src_b) & (src_a ^ dest)) >> 31)
+  v_flag = (((src_a ^ src_b) & (~src_b ^ dest)) >> 31)
 
 #define calculate_v_flag_add(dest, src_a, src_b)                              \
   v_flag = ((~((src_a) ^ (src_b)) & ((src_a) ^ (dest))) >> 31)
@@ -571,24 +558,8 @@ const u8 bit_count[256] =
   reg[REG_CPSR] = (n_flag << 31) | (z_flag << 30) | (c_flag << 29) |          \
    (v_flag << 28) | (reg[REG_CPSR] & 0xFF)                                    \
 
-#if GBSP_FETCH_PC_ACTIVE
 #define check_pc_region()                                                     \
-  new_pc_region = (fetch_pc >> 15);                                        \
-  if(new_pc_region != pc_region)                                              \
-  {                                                                           \
-    pc_region = new_pc_region;                                                \
-    pc_address_block = memory_map_read[new_pc_region];                        \
-    touch_gamepak_page(pc_region);                                            \
-                                                                              \
-    if(!pc_address_block)                                                     \
-      pc_address_block = load_gamepak_page(pc_region & 0x3FF);                \
-    fetch_pc = reg[REG_PC]; /* Preserve slow-path reload. */                  \
-  }                                                                           \
-
-
-#else
-#define check_pc_region()                                                     \
-  new_pc_region = (PCR >> 15);                                        \
+  new_pc_region = (reg[REG_PC] >> 15);                                        \
   if(new_pc_region != pc_region)                                              \
   {                                                                           \
     pc_region = new_pc_region;                                                \
@@ -599,11 +570,9 @@ const u8 bit_count[256] =
       pc_address_block = load_gamepak_page(pc_region & 0x3FF);                \
   }                                                                           \
 
-
-#endif
 
 #define arm_pc_offset(val)                                                    \
-  PCW(PCR + (val))                                                          \
+  reg[REG_PC] += val                                                          \
 
 #define arm_next_instruction()                                                \
 {                                                                             \
@@ -612,7 +581,7 @@ const u8 bit_count[256] =
 }                                                                             \
 
 #define thumb_pc_offset(val)                                                  \
-  PCW(PCR + (val))                                                          \
+  reg[REG_PC] += val                                                          \
 
 
 // It should be okay to still generate result flags, spsr will overwrite them.
@@ -623,10 +592,10 @@ const u8 bit_count[256] =
   if((read_ioreg(REG_IE) & read_ioreg(REG_IF)) &&                             \
    read_ioreg(REG_IME) && ((reg[REG_CPSR] & 0x80) == 0))                      \
   {                                                                           \
-    REG_MODE(MODE_IRQ)[6] = PCR + 4;                                  \
+    REG_MODE(MODE_IRQ)[6] = reg[REG_PC] + 4;                                  \
     REG_SPSR(MODE_IRQ) = reg[REG_CPSR];                                       \
     reg[REG_CPSR] = 0xD2;                                                     \
-    PCW(0x00000018);                                                 \
+    reg[REG_PC] = 0x00000018;                                                 \
     set_cpu_mode(MODE_IRQ);                                                   \
     goto arm_loop;                                                            \
   }                                                                           \
@@ -820,7 +789,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   reg[rd] = psr_reg                                                           \
 
 #define arm_psr_store_cpsr(source)                                            \
-  collapse_flags_consumer();  /* reads the flag bits it does not overwrite */ \
+  collapse_flags();                                                           \
   const u32 store_mask = cpsr_masks[psr_pfield][PRIVMODE(reg[CPU_MODE])];     \
   reg[REG_CPSR] = (source & store_mask) | (reg[REG_CPSR] & (~store_mask));    \
   extract_flags();                                                            \
@@ -875,12 +844,12 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   {                                                                           \
     /* Account for cycles and other stats */                                  \
     u8 region = _address >> 24;                                               \
-    cycles_remaining -= WS_NSEQ(region, (size - 8) / 16);                 \
+    cycles_remaining -= ws_cyc_nseq[region][(size - 8) / 16];                 \
     STATS_MEMORY_ACCESS(read, type, region);                                  \
   }                                                                           \
                                                                               \
   if (                                                                        \
-     (((_address >> 24) == 0) && (PCR >= 0x4000)) ||  /* BIOS read */ \
+     (((_address >> 24) == 0) && (reg[REG_PC] >= 0x4000)) ||  /* BIOS read */ \
      (_address & aligned_address_mask##size) ||      /* Unaligned access */   \
      !(map = memory_map_read[_address >> 15])        /* Unmapped memory */    \
   )                                                                           \
@@ -894,10 +863,21 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   }                                                                           \
 }                                                                             \
 
-#if GBSP_COMPACT_READS_ACTIVE
-#undef fast_read_memory
-#define fast_read_memory(size, type, addr, dest, readfn) \
-    gbsp_compact_read(size, type, addr, dest, readfn)
+/* Work RAM stores (the stack, most game data) straight into the arrays, as
+   write_memory##size does for regions 2 and 3; everything else (I/O,
+   palette, VRAM, OAM, save chips) through the handlers. Without the dynarec
+   there is no self-modifying-code tracking to update. */
+#if SMC_DETECTION
+#define fast_write_ram(size, _address, value)                                 \
+  cpu_alert |= write_memory##size(_address, value);
+#else
+#define fast_write_ram(size, _address, value)                                 \
+  if ((_address >> 24) == 0x02)                                               \
+    address##size(ewram, (_address & 0x3FFFF)) = eswap##size(value);          \
+  else if ((_address >> 24) == 0x03)                                          \
+    address##size(iwram, (_address & 0x7FFF)) = eswap##size(value);           \
+  else                                                                        \
+    cpu_alert |= write_memory##size(_address, value);
 #endif
 
 #define fast_write_memory(size, type, address, value)                         \
@@ -906,11 +886,11 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   if(_address < 0x10000000)                                                   \
   {                                                                           \
     u8 region = _address >> 24;                                               \
-    cycles_remaining -= WS_NSEQ(region, (size - 8) / 16);                 \
+    cycles_remaining -= ws_cyc_nseq[region][(size - 8) / 16];                 \
     STATS_MEMORY_ACCESS(write, type, region);                                 \
   }                                                                           \
                                                                               \
-  gbsp_store_memory(size, _address, value);                           \
+  fast_write_ram(size, _address, value)                                       \
 }                                                                             \
 
 #define load_aligned32(address, dest)                                         \
@@ -921,7 +901,7 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   {                                                                           \
     /* Account for cycles and other stats */                                  \
     u8 region = _address >> 24;                                               \
-    cycles_remaining -= WS_SEQ(region, 1);                                \
+    cycles_remaining -= ws_cyc_seq[region][1];                                \
     STATS_MEMORY_ACCESS(read, u32, region);                                   \
   }                                                                           \
   if(_address < 0x10000000 && map)                                            \
@@ -941,10 +921,10 @@ const u32 spsr_masks[4] = { 0x00000000, 0x000000EF, 0xF0000000, 0xF00000EF };
   {                                                                           \
     /* Account for cycles and other stats */                                  \
     u8 region = _address >> 24;                                               \
-    cycles_remaining -= WS_SEQ(region, 1);                                \
+    cycles_remaining -= ws_cyc_seq[region][1];                                \
     STATS_MEMORY_ACCESS(write, u32, region);                                  \
   }                                                                           \
-  gbsp_store_memory(32, _address, value);                               \
+  fast_write_ram(32, _address, value)                                         \
 }                                                                             \
 
 #define load_memory_u8(address, dest)                                         \
@@ -1046,13 +1026,15 @@ inline cpu_alert_type exec_arm_block_mem(u32 rn, u32 reglist, s32 &cycles_remain
 
   arm_pc_offset(4);  // Advance PC
 
-  gbsp_for_register(i, reglist, 16) {
-    if (mode == AccLoad) {
-      load_aligned32(address, reg[i]);
-    } else {
-      store_aligned32(address, (i == REG_PC) ? PCR + 4 : reg[i]);
+  for (u32 i = 0; i < 16; i++)  {
+    if ((reglist >> i) & 0x01) {
+      if (mode == AccLoad) {
+        load_aligned32(address, reg[i]);
+      } else {
+        store_aligned32(address, (i == REG_PC) ? reg[REG_PC] + 4 : reg[i]);
+      }
+      address += 4;
     }
-    address += 4;
   }
 
   if (writeback && !writeback_first)
@@ -1093,18 +1075,22 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   thumb_pc_offset(2);  // Advance PC
 
   if (mode == AccLoad) {
-    gbsp_for_register(i, reglist, 8) {
-      load_aligned32(address, reg[i]);
-      address += 4;
+    for (u32 i = 0; i < 8; i++)  {
+      if ((reglist >> i) & 0x01) {
+        load_aligned32(address, reg[i]);
+        address += 4;
+      }
     }
     if (reglist & (1 << REG_PC)) {
       load_aligned32(address, reg[REG_PC]);
       reg[REG_PC] &= ~0x01;
     }
   } else {
-    gbsp_for_register(i, reglist, 8) {
-      store_aligned32(address, reg[i]);
-      address += 4;
+    for (u32 i = 0; i < 8; i++)  {
+      if ((reglist >> i) & 0x01) {
+        store_aligned32(address, reg[i]);
+        address += 4;
+      }
     }
     if (reglist & (1 << REG_LR)) {
       store_aligned32(address, reg[REG_LR]);
@@ -1322,7 +1308,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   const u32 _sa = src_a;                                                      \
   const u32 _sb = src_b;                                                      \
   u32 dest = _sa - _sb;                                                       \
-  calculate_flags_sub(dest, _sa, _sb, 1);                                     \
+  calculate_flags_sub(dest, src_a, src_b, 1);                                 \
   thumb_pc_offset(2);                                                         \
 }                                                                             \
 
@@ -1342,7 +1328,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   thumb_pc_offset(-2);                                                        \
   if(rd == 15)                                                                \
   {                                                                           \
-    PCW(dest & ~0x01);                                               \
+    reg[REG_PC] = dest & ~0x01;                                               \
   }                                                                           \
   else                                                                        \
   {                                                                           \
@@ -1371,7 +1357,7 @@ inline cpu_alert_type exec_thumb_block_mem(u32 rn, u32 reglist, s32 &cycles_rema
   {                                                                           \
     thumb_pc_offset(2);                                                       \
   }                                                                           \
-  cycles_remaining -= WS_NSEQ(PCR >> 24, 0);                      \
+  cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];                      \
 }                                                                             \
 
 // When a mode change occurs from non-FIQ to non-FIQ retire the current
@@ -1436,7 +1422,7 @@ cpu_alert_type check_interrupt() {
 
 // Checks for pending IRQs and raises them. This changes the CPU mode
 // which means that it must be called with a valid CPU state.
-u32 check_and_raise_interrupts()
+XT_HOT u32 check_and_raise_interrupts()
 {
   // Check any IRQ flag pending, IME and CPSR-IRQ enabled
   if (cpu_has_interrupt())
@@ -1445,10 +1431,10 @@ u32 check_and_raise_interrupts()
     reg[REG_BUS_VALUE] = 0xe55ec002;
 
     // Interrupt handler in BIOS
-    REG_MODE(MODE_IRQ)[6] = PCR + 4;
+    REG_MODE(MODE_IRQ)[6] = reg[REG_PC] + 4;
     REG_SPSR(MODE_IRQ) = reg[REG_CPSR];
     reg[REG_CPSR] = 0xD2;
-    PCW(0x00000018);
+    reg[REG_PC] = 0x00000018;
 
     set_cpu_mode(MODE_IRQ);
 
@@ -1487,36 +1473,169 @@ u16 palette_ram[512];
 u16 palette_ram_converted[512];
 #ifndef RETRO_GO
 u8 ewram[(1024 * 256) << SMC_DETECTION];
-u8 iwram[(1024 * 32) << SMC_DETECTION];
 u8 vram[1024 * 96];
 #endif
+u8 iwram[(1024 * 32) << SMC_DETECTION];
 u8 *memory_map_read[8 * 1024];
 u16 io_registers[512];
 #endif
 
+#ifdef GBAPROF
+extern "C" { u32 gbaprof_instr; }
+#define GBAPROF_COUNT() gbaprof_instr++
+#else
+#define GBAPROF_COUNT()
+#endif
+
+#ifdef PCHIST
+/* PC harness only: how often each PC executes (finding idle loops) */
+#define PCHIST_SIZE (1 << 16)
+static struct { u32 pc, n; } pchist[PCHIST_SIZE];
+static u32 pchist_dropped, pchist_frames;
+/* BREAKPC=a,b,...  print the registers each time one of these PCs runs (first
+   60 hits): the arguments a routine is called with (NFS Underground calls a
+   byte memset at 030066cc with a negative count). */
+static u32 breakpc[8];
+static int breakpc_n = -1, breakpc_hits;
+static int breakreg = -1; static u32 breakmin;   /* BREAKREG=r:min  only hits with reg[r] >= min (unsigned) */
+static u32 breakpc_total;
+static void breakpc_check(u32 pc)
+{
+  if (breakpc_n < 0)
+  {
+    breakpc_n = 0;
+    const char *e = getenv("BREAKPC");
+    while (e && *e && breakpc_n < 8)
+    {
+      char *end;
+      breakpc[breakpc_n++] = (u32)strtoul(e, &end, 0);
+      e = (*end == ',') ? end + 1 : end;
+      if (end == e && *end != ',') break;
+    }
+    const char *r = getenv("BREAKREG");
+    if (r) { breakreg = atoi(r); const char *c = strchr(r, ':'); breakmin = c ? (u32)strtoul(c + 1, NULL, 0) : 0; }
+  }
+  for (int i = 0; i < breakpc_n; i++)
+    if (pc == breakpc[i] && (breakpc_total++, 1) && breakpc_hits < 60 &&
+        (breakreg < 0 || reg[breakreg] >= breakmin))
+    {
+      breakpc_hits++;
+      printf("BREAK #%u %08x", (unsigned)breakpc_total, (unsigned)pc);
+      for (int r = 0; r < 16; r++) printf(" r%d=%08x", r, (unsigned)reg[r]);
+      printf(" cpsr=%08x\n", (unsigned)reg[REG_CPSR]);
+    }
+}
+static inline void pchist_add(u32 pc)
+{
+  breakpc_check(pc);
+  u32 h = (pc * 2654435761u) >> 16;
+  /* a bounded probe: a full table used to walk it for ever looking for a PC
+     that is not in it */
+  for (int i = 0; i < 16; i++, h = (h + 1) & (PCHIST_SIZE - 1))
+    if (!pchist[h].n || pchist[h].pc == pc)
+    {
+      pchist[h].pc = pc;
+      pchist[h].n++;
+      return;
+    }
+  pchist_dropped++;
+}
+/* one frame's worth, so the hits can be read per frame rather than per run */
+extern "C" void pchist_frame(void) { pchist_frames++; }
+extern "C" void pchist_dump(int top)
+{
+  u64 total = 0;
+  double cum = 0;
+  const double f = pchist_frames ? pchist_frames : 1;
+  for (int i = 0; i < PCHIST_SIZE; i++) total += pchist[i].n;
+  /* An idle loop shows up as a run of adjacent PCs with the same count: add
+     their shares together, that sum is the guest work an idle_loop_target_pc
+     in gba_over.h would remove. */
+  printf("PCHIST %u frames, %llu instructions (%.0f a frame)%s\n", (unsigned)pchist_frames,
+         (unsigned long long)total, total / f,
+         pchist_dropped ? " -- TABLE FULL, counts are short" : "");
+  if (pchist_dropped)
+    printf("PCHIST dropped %u hits: raise PCHIST_SIZE\n", (unsigned)pchist_dropped);
+  /* The candidate: the hottest PC, plus every PC within 32 bytes of it that
+     runs at least half as often — one short loop. gpSP burns the rest of the
+     frame when the PC the loop branches *back* to is reached, so the entry
+     for gba_over.h is the lowest PC of that run. */
+  {
+    int hot = -1;
+    for (int i = 0; i < PCHIST_SIZE; i++)
+      if (pchist[i].n && (hot < 0 || pchist[i].n > pchist[hot].n)) hot = i;
+    if (hot >= 0) {
+      u32 head = pchist[hot].pc, tail = pchist[hot].pc;
+      u64 loop = 0;
+      int n = 0;
+      for (int i = 0; i < PCHIST_SIZE; i++)
+        if (pchist[i].n >= pchist[hot].n / 2 && pchist[i].pc - (pchist[hot].pc - 32) <= 64) {
+          if (pchist[i].pc < head) head = pchist[i].pc;
+          if (pchist[i].pc > tail) tail = pchist[i].pc;
+          loop += pchist[i].n;
+          n++;
+        }
+      printf("PCHIST candidate idle loop %08x..%08x (%d PCs, %.1f%% of the instructions): "
+             "try IDLEPC=0x%x, and gba_over.h idle_loop_target_pc 0x%x\n",
+             head, tail, n, 100.0 * loop / (total ? total : 1), head, head);
+    }
+  }
+  for (int k = 0; k < top; k++) {
+    int best = -1;
+    for (int i = 0; i < PCHIST_SIZE; i++)
+      if (pchist[i].n && (best < 0 || pchist[i].n > pchist[best].n)) best = i;
+    if (best < 0) break;
+    const double share = 100.0 * pchist[best].n / (total ? total : 1);
+    cum += share;
+    printf("PCHIST %08x %10u %8.0f/frame %5.2f%% (cum %5.2f%%)\n", pchist[best].pc,
+           pchist[best].n, pchist[best].n / f, share, cum);
+    pchist[best].n = 0;
+  }
+}
+#define PCHIST_ADD() pchist_add(reg[REG_PC])
+#else
+#define PCHIST_ADD()
+#endif
+
+#ifdef RETRO_GO
+#include "m4a_hle.h"
+#ifdef HAVE_DYNAREC
+/* the Xtensa dynarec runs the m4a mixer loop natively too (xtensa_stub.c):
+   a translated instruction at a loop head calls m4a_dynarec_run first */
+extern "C" int m4a_dynarec_head(u32 pc) { return pc == m4a_pc_out || pc == m4a_pc_in; }
+extern "C" void m4a_dynarec_check(void)
+{
+  u32 out = m4a_pc_out;
+  m4a_check();
+  if (m4a_pc_out != out)
+    flush_translation_cache_ram();   /* retranslate with the hook at the new loop */
+}
+/* ~0: not handled (the translated code goes on); else the next PC */
+extern "C" u32 m4a_dynarec_run(u32 pc, s32 *cycles)
+{
+  u32 n = reg[REG_N_FLAG], z = reg[REG_Z_FLAG], c = reg[REG_C_FLAG], v = reg[REG_V_FLAG];
+  if (!m4a_run(pc, *cycles, n, z, c, v))
+    return 0xFFFFFFFF;
+  reg[REG_N_FLAG] = n; reg[REG_Z_FLAG] = z; reg[REG_C_FLAG] = c; reg[REG_V_FLAG] = v;
+  return pc;
+}
+#endif
+#endif
+
+#ifdef HAVE_DYNAREC
+/* the dynarec build keeps the interpreter as a fallback only (games that
+   rewrite their own code in a loop): in flash, the internal RAM is short */
+void execute_arm(u32 cycles)
+#else
 IRAM_ATTR void execute_arm(u32 cycles)
+#endif
 {
   u32 opcode;
   u32 condition;
   u32 n_flag, z_flag, c_flag, v_flag;
-  /* cheat_master_hook only changes via cheat_parse()/cheat_clear(), both
-   * called by the frontend outside of execute_arm; process_cheats() (called
-   * from inside the loop below) never writes it. Safe to snapshot once.
-   * CONFIG_GBSP_NO_CHEAT_HOOK drops the snapshot and the per-instruction
-   * test below entirely -- see cheats.c, which refuses cheat_parse() when
-   * this is set so a future cheat UI fails loudly instead of silently. */
-#ifndef CONFIG_GBSP_NO_CHEAT_HOOK
-  u32 cheat_hook = cheat_master_hook;
-#endif
-  u32 pc_region = (PCR >> 15);
+  u32 pc_region = (reg[REG_PC] >> 15);
   u8 *pc_address_block = memory_map_read[pc_region];
   u32 new_pc_region;
-#if GBSP_FETCH_PC_ACTIVE
-  u32 fetch_pc;
-#ifdef CONFIG_GBSP_THUMB_RESIDENT_PC
-  u32 pc_l;   /* Thumb resident PC, see thumb_loop */
-#endif
-#endif
   s32 cycles_remaining;
   u32 update_ret;
   cpu_alert_type cpu_alert;
@@ -1526,6 +1645,17 @@ IRAM_ATTR void execute_arm(u32 cycles)
   touch_gamepak_page(pc_region);
 
   cycles_remaining = cycles;
+#ifdef RETRO_GO
+  m4a_check();
+  /* constant for this call (m4a_check above, game load): kept in locals so
+     the per-instruction checks do not reload globals. The two m4a loop heads
+     are 4 or 8 bytes apart: one unsigned range test, then the exact one. */
+  const u32 idle_pc = idle_loop_target_pc;
+  const u32 m4a_lo = m4a_pc_out < m4a_pc_in ? m4a_pc_out : m4a_pc_in;
+  const u32 m4a_span = (m4a_pc_out < m4a_pc_in ? m4a_pc_in : m4a_pc_out) - m4a_lo;
+#else
+  const u32 idle_pc = idle_loop_target_pc;
+#endif
   while(1)
   {
     /* Do not execute until CPU is active */
@@ -1546,39 +1676,42 @@ IRAM_ATTR void execute_arm(u32 cycles)
     do
     {
 arm_loop:
-#ifdef CONFIG_GBSP_CPU_ALERT_PER_INSTRUCTION
-       /* cpu_alert only matters to the test at the end of this instruction:
-        * everything that sets HALT/IRQ reaches that test in the same
-        * instruction (no handler that assigns it jumps straight back to a
-        * loop head). Starting each instruction at NONE lets the compiler
-        * drop the test, and the stack slot, wherever a handler cannot set it.
-        * See CONFIG_GBSP_CPU_ALERT_PER_INSTRUCTION. */
-       cpu_alert = CPU_ALERT_NONE;
-#endif
 
-       collapse_flags_dispatch();
+#ifndef RETRO_GO
+       collapse_flags();
 
-#ifndef CONFIG_GBSP_NO_CHEAT_HOOK
        /* Process cheats if we are about to execute the cheat hook */
-       if (PCR == cheat_hook)
+       if (reg[REG_PC] == cheat_master_hook)
           process_cheats();
 #endif
+       /* RETRO_GO: no cheats, and the flags live in n/z/c/v_flag: CPSR is
+          rebuilt only where it is read (MRS, MSR, SWI, loop exits, which
+          already collapse), not before every instruction */
 
        /* Execute ARM instruction */
        using_instruction(arm);
-#if GBSP_FETCH_PC_ACTIVE
-       fetch_pc = PCR;
+       PCHIST_ADD();
+       GBAPROF_COUNT();
        check_pc_region();
-       fetch_pc &= ~0x03;
-       PCW(fetch_pc);
-       opcode = readaddress32(pc_address_block, (fetch_pc & 0x7FFF));
-#else
-       check_pc_region();
-       PCW(PCR & (~0x03));
-       opcode = readaddress32(pc_address_block, (PCR & 0x7FFF));
+       reg[REG_PC] &= ~0x03;
+#ifdef RETRO_GO
+       /* the m4a mixer loop, natively (m4a_hle.h) */
+       if (__builtin_expect(reg[REG_PC] - m4a_lo <= m4a_span, 0) &&
+           (reg[REG_PC] == m4a_pc_out || reg[REG_PC] == m4a_pc_in))
+       {
+         u32 hle_pc = reg[REG_PC];
+         if (m4a_run(hle_pc, cycles_remaining, n_flag, z_flag, c_flag, v_flag))
+         {
+           reg[REG_PC] = hle_pc;
+           goto arm_hle_done;
+         }
+       }
 #endif
+       opcode = readaddress32(pc_address_block, (reg[REG_PC] & 0x7FFF));
        condition = opcode >> 28;
 
+       /* nearly every ARM instruction is AL: skip the condition dispatch */
+       if (__builtin_expect(condition != 0xE, 0))
        switch(condition)
        {
           case 0x0:
@@ -1672,7 +1805,7 @@ arm_loop:
        }
 
        #ifdef TRACE_INSTRUCTIONS
-       interp_trace_instruction(PCR, 1);
+       interp_trace_instruction(reg[REG_PC], 1);
        #endif
 
        switch((opcode >> 20) & 0xFF)
@@ -2147,17 +2280,15 @@ arm_loop:
                    u32 src = reg[rn];
                    if(src & 0x01)
                    {
-                      PCW(src - 1);
+                      reg[REG_PC] = src - 1;
                       reg[REG_CPSR] |= 0x20;
-                      /* keeps the flags this read-modify-write carried over */
-                      collapse_flags_consumer();
                       goto thumb_loop;
                    }
                    else
                    {
-                      PCW(src);
+                      reg[REG_PC] = src;
                    }
-                   cycles_remaining -= WS_NSEQ(PCR >> 24, 1);
+                   cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
                 }
                 else
                 {
@@ -3075,8 +3206,8 @@ arm_loop:
              {
                 /* B offset */
                 arm_decode_branch();
-                PCW(PCR + (offset + 8));
-                cycles_remaining -= WS_NSEQ(PCR >> 24, 1);
+                reg[REG_PC] += offset + 8;
+                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
                 break;
              }
 
@@ -3084,9 +3215,9 @@ arm_loop:
              {
                 /* BL offset */
                 arm_decode_branch();
-                reg[REG_LR] = PCR + 4;
-                PCW(PCR + (offset + 8));
-                cycles_remaining -= WS_NSEQ(PCR >> 24, 1);
+                reg[REG_LR] = reg[REG_PC] + 4;
+                reg[REG_PC] += offset + 8;
+                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][1];
                 break;
              }
 
@@ -3099,9 +3230,9 @@ arm_loop:
           case 0xF0 ... 0xFF:
             collapse_flags();
             reg[REG_BUS_VALUE] = 0xe3a02004;  // After SWI, we read bios[0xE4]
-            REG_MODE(MODE_SUPERVISOR)[6] = PCR + 4;
+            REG_MODE(MODE_SUPERVISOR)[6] = reg[REG_PC] + 4;
             REG_SPSR(MODE_SUPERVISOR) = reg[REG_CPSR];
-            PCW(0x00000008);
+            reg[REG_PC] = 0x00000008;
             // Move to ARM mode, Supervisor mode and disable IRQs
             reg[REG_CPSR] = (reg[REG_CPSR] & ~0x3F) | 0x13 | 0x80;
             set_cpu_mode(MODE_SUPERVISOR);
@@ -3111,12 +3242,16 @@ arm_loop:
 skip_instruction:
 
        /* End of Execute ARM instruction */
-       cycles_remaining -= WS_SEQ((PCR >> 24) & 0xF, 1);
+       cycles_remaining -= ws_cyc_seq[(reg[REG_PC] >> 24) & 0xF][1];
 
-       if (PCR == idle_loop_target_pc && cycles_remaining > 0) cycles_remaining = 0;
+       if (__builtin_expect(reg[REG_PC] == idle_pc, 0) && cycles_remaining > 0) cycles_remaining = 0;
 
        if (cpu_alert & (CPU_ALERT_HALT | CPU_ALERT_IRQ))
          goto alert;
+#ifdef RETRO_GO
+arm_hle_done:
+       ;
+#endif
 
     } while(cycles_remaining > 0);
 
@@ -3130,61 +3265,29 @@ skip_instruction:
     do
     {
 thumb_loop:
-#ifdef CONFIG_GBSP_THUMB_RESIDENT_PC
-       /* Thumb resident PC: pc_l always equals reg[REG_PC] in this loop.
-        * Every PC write is written through to reg[] (helpers such as the
-        * open-bus reads, and Rs = PC in the hi-register ops, read it
-        * there) and reads use pc_l. Thumb register indices are 0-7, so
-        * only the explicit PC writes and the block transfer helpers (which
-        * advance or load the PC themselves: PC_RELOAD() after them) change
-        * it. Every jump into this loop (mode switch, outer loop, SPSR
-        * restore) comes through this label and reloads pc_l; only the
-        * normal end of an instruction goes back to thumb_loop_pc. The
-        * slow page-change path still reloads from reg[] as before. */
-       pc_l = reg[REG_PC];
-thumb_loop_pc:
-#undef PCR
-#define PCR pc_l
-#undef PCW
-#define PCW(x) (reg[REG_PC] = pc_l = (x))
-#undef PC_RELOAD
-#define PC_RELOAD() (pc_l = reg[REG_PC])
-#endif
-#ifdef CONFIG_GBSP_CPU_ALERT_PER_INSTRUCTION
-       /* cpu_alert only matters to the test at the end of this instruction:
-        * everything that sets HALT/IRQ reaches that test in the same
-        * instruction (no handler that assigns it jumps straight back to a
-        * loop head). Starting each instruction at NONE lets the compiler
-        * drop the test, and the stack slot, wherever a handler cannot set it.
-        * See CONFIG_GBSP_CPU_ALERT_PER_INSTRUCTION. */
-       cpu_alert = CPU_ALERT_NONE;
-#endif
 
-       collapse_flags_dispatch();
+#ifndef RETRO_GO
+       collapse_flags();
 
-#ifndef CONFIG_GBSP_NO_CHEAT_HOOK
        /* Process cheats if we are about to execute the cheat hook */
-       if (PCR == cheat_hook)
+       if (reg[REG_PC] == cheat_master_hook)
           process_cheats();
 #endif
+       /* RETRO_GO: no cheats, and the flags live in n/z/c/v_flag: CPSR is
+          rebuilt only where it is read (MRS, MSR, SWI, loop exits, which
+          already collapse), not before every instruction */
 
        /* Execute THUMB instruction */
 
        using_instruction(thumb);
-#if GBSP_FETCH_PC_ACTIVE
-       fetch_pc = PCR;
+       PCHIST_ADD();
+       GBAPROF_COUNT();
        check_pc_region();
-       fetch_pc &= ~0x01;
-       PCW(fetch_pc);
-       opcode = readaddress16(pc_address_block, (fetch_pc & 0x7FFF));
-#else
-       check_pc_region();
-       PCW(PCR & (~0x01));
-       opcode = readaddress16(pc_address_block, (PCR & 0x7FFF));
-#endif
+       reg[REG_PC] &= ~0x01;
+       opcode = readaddress16(pc_address_block, (reg[REG_PC] & 0x7FFF));
 
        #ifdef TRACE_INSTRUCTIONS
-       interp_trace_instruction(PCR, 0);
+       interp_trace_instruction(reg[REG_PC], 0);
        #endif
 
        switch((opcode >> 8) & 0xFF)
@@ -3380,12 +3483,12 @@ thumb_loop_pc:
                 src = reg[rs];
                 if(src & 0x01)
                 {
-                   PCW(src - 1);
+                   reg[REG_PC] = src - 1;
                 }
                 else
                 {
                    /* Switch to ARM mode */
-                   PCW(src);
+                   reg[REG_PC] = src;
                    reg[REG_CPSR] &= ~0x20;
                    collapse_flags();
                    goto arm_loop;
@@ -3395,7 +3498,7 @@ thumb_loop_pc:
 
           case 0x48 ... 0x4F:
              /* LDR r0..7, [pc + imm] */
-             thumb_access_memory(load, imm, ((PCR - 2) & ~2) + (imm * 4) + 4, reg[(opcode >> 8) & 7], u32);
+             thumb_access_memory(load, imm, ((reg[REG_PC] - 2) & ~2) + (imm * 4) + 4, reg[(opcode >> 8) & 7], u32);
              break;
 
           case 0x50:
@@ -3488,7 +3591,7 @@ thumb_loop_pc:
 
           case 0xA0 ... 0xA7:
              /* ADD r0..7, pc, +imm */
-             thumb_add_noflags(imm, ((opcode >> 8) & 7), (PCR & ~2) + 4, (imm * 4));
+             thumb_add_noflags(imm, ((opcode >> 8) & 7), (reg[REG_PC] & ~2) + 4, (imm * 4));
              break;
 
           case 0xA8 ... 0xAF:
@@ -3515,37 +3618,31 @@ thumb_loop_pc:
           case 0xB4:  /* PUSH rlist */
              cpu_alert |= exec_thumb_block_mem<AccStore, AddrPreDec>(
                REG_SP, opcode & 0xFF, cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xB5:  /* PUSH rlist, lr */
              cpu_alert |= exec_thumb_block_mem<AccStore, AddrPreDec>(
                REG_SP, (opcode & 0xFF) | (1 << REG_LR), cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xBC:  /* POP rlist */
              cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
                REG_SP, opcode & 0xFF, cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xBD:  /* POP rlist, pc */
              cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
                REG_SP, (opcode & 0xFF) | (1 << REG_PC), cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xC0 ... 0xC7:    /* STMIA r0..7!, rlist */
              cpu_alert |= exec_thumb_block_mem<AccStore, AddrPostInc>(
                (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xC8 ... 0xCF:    /* LDMIA r0..7!, rlist */
              cpu_alert |= exec_thumb_block_mem<AccLoad, AddrPostInc>(
                (opcode >> 8) & 7, (opcode & 0xFF), cycles_remaining);
-             PC_RELOAD();
              break;
 
           case 0xD0:   /* BEQ label */
@@ -3593,9 +3690,9 @@ thumb_loop_pc:
 
           case 0xDF:
              collapse_flags();
-             REG_MODE(MODE_SUPERVISOR)[6] = PCR + 2;
+             REG_MODE(MODE_SUPERVISOR)[6] = reg[REG_PC] + 2;
              REG_SPSR(MODE_SUPERVISOR) = reg[REG_CPSR];
-             PCW(0x00000008);
+             reg[REG_PC] = 0x00000008;
              // Move to ARM mode, Supervisor mode and disable IRQs
              reg[REG_CPSR] = (reg[REG_CPSR] & ~0x3F) | 0x13 | 0x80;
              set_cpu_mode(MODE_SUPERVISOR);
@@ -3608,8 +3705,8 @@ thumb_loop_pc:
                 /* B label */
                 thumb_decode_branch();
                 s32 br_offset = ((s32)(offset << 21) >> 20) + 4;
-                PCW(PCR + (br_offset));
-                cycles_remaining -= WS_NSEQ(PCR >> 24, 0);
+                reg[REG_PC] += br_offset;
+                cycles_remaining -= ws_cyc_nseq[reg[REG_PC] >> 24][0];
                 break;
              }
 
@@ -3617,7 +3714,7 @@ thumb_loop_pc:
              {
                 /* (low word) BL label */
                 thumb_decode_branch();
-                reg[REG_LR] = PCR + 4 + ((s32)(offset << 21) >> 9);
+                reg[REG_LR] = reg[REG_PC] + 4 + ((s32)(offset << 21) >> 9);
                 thumb_pc_offset(2);
                 break;
              }
@@ -3626,35 +3723,24 @@ thumb_loop_pc:
              {
                 /* (high word) BL label */
                 thumb_decode_branch();
-                u32 newlr = (PCR + 2) | 0x01;
+                u32 newlr = (reg[REG_PC] + 2) | 0x01;
                 u32 newpc = reg[REG_LR] + (offset * 2);
                 reg[REG_LR] = newlr;
-                PCW(newpc);
-                cycles_remaining -= WS_NSEQ(newpc >> 24, 0);
+                reg[REG_PC] = newpc;
+                cycles_remaining -= ws_cyc_nseq[newpc >> 24][0];
                 break;
              }
        }
 
        /* End of Execute THUMB instruction */
-       cycles_remaining -= WS_SEQ((PCR >> 24) & 0xF, 0);
+       cycles_remaining -= ws_cyc_seq[(reg[REG_PC] >> 24) & 0xF][0];
 
-       if (PCR == idle_loop_target_pc && cycles_remaining > 0) cycles_remaining = 0;
+       if (__builtin_expect(reg[REG_PC] == idle_pc, 0) && cycles_remaining > 0) cycles_remaining = 0;
 
        if (cpu_alert & (CPU_ALERT_HALT | CPU_ALERT_IRQ))
           goto alert;
 
-#ifdef CONFIG_GBSP_THUMB_RESIDENT_PC
-      if (cycles_remaining > 0) goto thumb_loop_pc;
-    } while(0);
-#undef PCR
-#define PCR (reg[REG_PC])
-#undef PCW
-#define PCW(x) (reg[REG_PC] = (x))
-#undef PC_RELOAD
-#define PC_RELOAD() ((void)0)
-#else
     } while(cycles_remaining > 0);
-#endif
 
     collapse_flags();
     update_ret = update_gba(cycles_remaining);
@@ -3682,12 +3768,12 @@ void init_cpu(void)
 
   if (selected_boot_mode == boot_game) {
     reg[REG_SP] = 0x03007F00;
-    PCW(0x08000000);
+    reg[REG_PC] = 0x08000000;
     reg[REG_CPSR] = 0x0000001F;   // system mode
     reg[CPU_MODE] = MODE_SYSTEM;
   } else {
     reg[REG_SP] = 0x03007F00;
-    PCW(0x00000000);
+    reg[REG_PC] = 0x00000000;
     reg[REG_CPSR] = 0x00000013 | 0xC0;  // supervisor
     reg[CPU_MODE] = MODE_SUPERVISOR;
   }
@@ -3707,9 +3793,9 @@ bool cpu_check_savestate(const u8 *src)
     return false;
 
   return bson_contains_key(cpudoc, "bus-value", BSON_TYPE_INT32) &&
-         bson_contains_key(cpudoc, "regs", BSON_TYPE_ARR) &&
-         bson_contains_key(cpudoc, "spsr", BSON_TYPE_ARR) &&
-         bson_contains_key(cpudoc, "regmod", BSON_TYPE_ARR);
+         bson_read_int32_array(cpudoc, "regs", NULL, REG_ARCH_COUNT) &&
+         bson_read_int32_array(cpudoc, "spsr", NULL, 6) &&
+         bson_read_int32_array(cpudoc, "regmod", NULL, 7*7);
 }
 
 

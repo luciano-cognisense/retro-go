@@ -34,6 +34,29 @@
   #define PATH_SEPARATOR_CHAR '/'
 #endif
 
+/* hot code called by the Xtensa dynarec's translated code: in IRAM, so that
+   the 32 KB instruction cache is left to the translated code (PSRAM) */
+#if defined(XTENSA_ARCH) && defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#define XT_HOT IRAM_ATTR
+#else
+#define XT_HOT
+#endif
+
+/* Core-1 renderer code that core 0 pays for: its flash fetches go through the
+   same SPI0 cache controller as core 0's PSRAM-resident translated code, so
+   core 1 reading its renderer out of flash is a request core 0 waits behind.
+   Measured on the board, 2026-10-10, Mario Kart Super Circuit: 54% of core 1's
+   ticks were flash code; moving the hot 24.7 KB to IRAM took that to 19% and
+   core 0's frame from 19.30 to 18.44 ms, 51 -> 54 fps. It costs 24.7 KB of the
+   internal RAM every gbsp game shares and left 60 KB free on the board, with
+   nothing refused. */
+#if defined(XTENSA_ARCH) && defined(ESP_PLATFORM)
+#define GBA_C1_HOT IRAM_ATTR
+#else
+#define GBA_C1_HOT
+#endif
+
 /* On x86 we pass arguments via registers instead of stack */
 #ifdef X86_ARCH
   #define function_cc __attribute__((regparm(2)))

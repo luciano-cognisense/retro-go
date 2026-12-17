@@ -20,6 +20,9 @@
 #include "common.h"
 #include "render_async.h"
 #include <ctype.h>
+#ifdef RETRO_GO
+void gbsp_render_sync(void);   /* video.cpp: lines drawn on core 1 */
+#endif
 
 #ifdef RETRO_GO
 #include <esp_cpu.h>
@@ -64,7 +67,7 @@ void rand_seed(u32 data) {
 }
 
 
-static unsigned update_timers(irq_type *irq_raised, unsigned completed_cycles)
+XT_HOT static unsigned update_timers(irq_type *irq_raised, unsigned completed_cycles)
 {
    unsigned i, ret = 0;
    for (i = 0; i < 4; i++)
@@ -102,6 +105,13 @@ static unsigned update_timers(irq_type *irq_raised, unsigned completed_cycles)
       }
 
       timer[i].count += (timer[i].reload << timer[i].prescale);
+      /* The counter reads its reload value right after an overflow, as on the
+         hardware. Keep count-up timer registers current so games reading them
+         between overflows receive the correct value. */
+      if(timer[i].status == TIMER_CASCADE)
+         write_ioreg(REG_TMXD(i), -timer[i].count);
+      else
+         write_ioreg(REG_TMXD(i), -(timer[i].count >> timer[i].prescale));
    }
    return ret;
 }
@@ -133,7 +143,7 @@ void init_main(void)
 #endif
 }
 
-u32 function_cc update_gba(int remaining_cycles)
+XT_HOT u32 function_cc update_gba(int remaining_cycles)
 {
 #ifdef RETRO_GO
   // Everything the emulator does that is not interpreting instructions passes
@@ -164,7 +174,7 @@ u32 function_cc update_gba(int remaining_cycles)
     // Timers can trigger DMA (usually sound) and consume cycles
     dma_cycles = update_timers(&irq_raised, completed_cycles);
     // Check for serial port IRQs as well.
-    if (update_serial(completed_cycles))
+    if (!update_serial_idle() && update_serial(completed_cycles))
       irq_raised |= IRQ_SERIAL;
 
     // Video count tracks the video cycles remaining until the next event
@@ -286,6 +296,9 @@ u32 function_cc update_gba(int remaining_cycles)
           // Force audio generation. Need to flush samples for this frame.
           render_gbc_sound();
 
+#ifdef RETRO_GO
+          gbsp_render_sync();   /* every line of the frame drawn (video.cpp) */
+#endif
           // We completed a frame, tell the dynarec to exit to the main thread
           GBSP_RENDER_BARRIER();  // nothing pending outside execute_arm()
           GBSP_RENDER_FRAME_END();
@@ -363,6 +376,10 @@ void reset_gba(void)
 {
   GBSP_RENDER_BARRIER();
   GBSP_RENDER_STATE_RESET();
+#if defined(XTENSA_ARCH) && defined(RETRO_GO) && defined(ESP_PLATFORM)
+  extern void gbsp_vram_mark_all(void);   /* video.cpp: the renderer's VRAM copy */
+  gbsp_vram_mark_all();
+#endif
   init_memory();
   init_main();
   init_cpu();
