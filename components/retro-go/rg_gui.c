@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "bitmaps/image_hourglass.h"
+#include "bitmaps/hol_buttons.h"
 #include "fonts/fonts.h"
 
 static struct
@@ -180,6 +181,20 @@ bool rg_gui_set_theme(const char *theme_name)
         strcpy(gui.theme_name, "");
         gui.theme_obj = NULL;
         RG_LOGI("Using built-in theme!\n");
+    }
+
+    if (strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0)
+    {
+        // Hands On Lab paper/ink palette (same values as the HOL_* dialog colours), not themeable.
+        gui.style.box_background = 0xF79D;
+        gui.style.box_header = 0x2187;
+        gui.style.box_border = 0xDEFB;
+        gui.style.item_standard = 0x2187;
+        gui.style.item_disabled = 0x638F;
+        gui.style.item_message = 0x638F;
+        gui.style.scrollbar = 0xBAE4;
+        gui.style.shadow = C_NONE;
+        return true;
     }
 
     gui.style.box_background = rg_gui_get_theme_color("dialog", "background", C_NAVY);
@@ -672,9 +687,166 @@ static size_t get_dialog_items_count(const rg_gui_option_t *options)
     return opt - options;
 }
 
+static bool hol_main_dialog(const char *title)
+{
+    return strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0 && title &&
+           (strcmp(title, "MENU") == 0 || strcmp(title, "OPÇÕES") == 0 ||
+            strcmp(title, "INICIAR JOGO") == 0 || strcmp(title, "RETOMAR") == 0 ||
+            strcmp(title, "SALVAR") == 0 || strcmp(title, "CARREGAR") == 0 ||
+            strcmp(title, "APAGAR SAVE") == 0);
+}
+
+#define HOL_PAPER  0xF79D
+#define HOL_INK    0x2187
+#define HOL_RULE   0xDEFB
+#define HOL_ACCENT 0xBAE4
+#define HOL_WHITE  0xFFFF
+#define HOL_MUTED  0x638F
+
+static bool hol_target(void)
+{
+    return strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0;
+}
+
+// One list row of the HOL modal. Every pixel of the row rectangle is painted exactly once with its
+// final colour (text boxes first, then the gaps around them), so moving the highlight never shows
+// an intermediate blank row on the LCD.
+static void draw_hol_row(int x, int width, int top, const rg_gui_option_t *option, bool selected)
+{
+    const int row_x = x + 14, row_y = top - 2, row_w = width - 28, row_h = 18;
+    const int text_x = x + 25;
+    const int label_width = option->value ? width - 132 : width - 50;
+    const int text_right = option->value ? x + width - 24 : text_x + label_width;
+    const rg_color_t bg = selected ? HOL_WHITE : HOL_PAPER;
+    const rg_color_t color = option->flags == RG_DIALOG_FLAG_DISABLED ? HOL_MUTED : HOL_INK;
+
+    int text_bottom = top + rg_gui_draw_text(text_x, top, label_width, option->label, color, bg,
+                                             RG_TEXT_ALIGN_LEFT).height;
+    if (option->value)
+        rg_gui_draw_text(x + width - 122, top, 98, option->value, selected ? HOL_INK : HOL_MUTED,
+                         bg, RG_TEXT_ALIGN_RIGHT);
+    text_bottom = RG_MIN(text_bottom, row_y + row_h);
+
+    rg_gui_draw_rect(row_x + 3, row_y, text_x - row_x - 3, row_h, 0, 0, bg);          // left gap
+    rg_gui_draw_rect(text_x, row_y, text_right - text_x, top - row_y, 0, 0, bg);       // above text
+    rg_gui_draw_rect(text_x, text_bottom, text_right - text_x, row_y + row_h - text_bottom, 0, 0, bg); // below
+    rg_gui_draw_rect(text_right, row_y, row_x + row_w - text_right, row_h, 0, 0, bg); // right gap
+    if (selected)
+        rg_gui_draw_rect(row_x + 3, row_y, row_w - 3, row_h, 1, HOL_RULE, C_NONE);
+    rg_gui_draw_rect(row_x, row_y, 3, row_h, 0, 0, selected ? HOL_ACCENT : HOL_PAPER);
+}
+
+// Remembers what the last HOL modal put on the LCD. If nothing else has touched the display since,
+// the next draw of the same dialog only repaints the list rows instead of the whole box.
+static struct
+{
+    const char *title;
+    const rg_gui_option_t *options;
+    size_t options_count;
+    int visible_count;
+    int font_index;
+    uint32_t write_seq;
+    bool valid;
+} hol_dialog_cache;
+
+static rg_rect_t rg_gui_draw_hol_dialog(const char *title, const rg_gui_option_t *options,
+                                        size_t options_count, int sel)
+{
+    bool menu = strcmp(title, "MENU") == 0;
+    bool launch = strcmp(title, "INICIAR JOGO") == 0;
+    bool slots = strcmp(title, "RETOMAR") == 0 || strcmp(title, "SALVAR") == 0 ||
+                 strcmp(title, "CARREGAR") == 0 || strcmp(title, "APAGAR SAVE") == 0;
+    int x = menu || launch || slots ? 36 : 31;
+    int y = launch || slots ? 25 : (menu ? 18 : 13);
+    int width = menu || launch || slots ? 248 : 258;
+    int height = launch || slots ? 190 : (menu ? 204 : 214);
+    int rows = menu ? 6 : (launch ? 5 : (slots ? 4 : 7));
+    int visible[options_count + 1];
+    int count = 0, selected_row = 0;
+    for (size_t i = 0; i < options_count; ++i)
+    {
+        int mode = options[i].flags & RG_DIALOG_FLAG_MODE_MASK;
+        if (mode == RG_DIALOG_FLAG_HIDDEN || mode == RG_DIALOG_FLAG_SKIP)
+            continue;
+        if ((int)i == sel)
+            selected_row = count;
+        visible[count++] = i;
+    }
+    int first = RG_MAX(0, selected_row - 2);
+    first = RG_MIN(first, RG_MAX(0, count - rows));
+
+    bool rows_only = hol_dialog_cache.valid && !gui.screen_buffer &&
+                     hol_dialog_cache.title == title && hol_dialog_cache.options == options &&
+                     hol_dialog_cache.options_count == options_count &&
+                     hol_dialog_cache.visible_count == count &&
+                     hol_dialog_cache.font_index == gui.font_index &&
+                     hol_dialog_cache.write_seq == rg_display_get_write_seq();
+
+    if (!rows_only)
+    {
+        // The game frame remains visible around the modal. The shadow is only the two strips that
+        // stick out (right and bottom) so the box area is never flashed dark before the paper.
+        rg_gui_draw_rect(x + width, y + 3, 2, height, 0, 0, HOL_INK);
+        rg_gui_draw_rect(x + 2, y + height, width, 3, 0, 0, HOL_INK);
+        rg_gui_draw_rect(x, y, width, height, 1, HOL_RULE, HOL_PAPER);
+        rg_gui_draw_text(x + 14, y + 8, 100, "HANDS ON LAB", HOL_INK, HOL_PAPER, RG_TEXT_ALIGN_LEFT);
+        rg_gui_draw_text(x + width - 134, y + 9, 120,
+                         menu ? "JOGO PAUSADO" : (launch ? "SELEÇÃO DE JOGO" :
+                         (slots ? "ESTADOS SALVOS" : "AJUSTES DO JOGO")), HOL_ACCENT,
+                         HOL_PAPER, RG_TEXT_ALIGN_RIGHT);
+        rg_gui_draw_rect(x + 14, y + 27, width - 28, 1, 0, 0, HOL_RULE);
+        rg_gui_draw_text(x + 14, y + 33, width - 28, title, HOL_INK, HOL_PAPER, RG_TEXT_ALIGN_LEFT);
+
+        rg_gui_draw_rect(x + 14, y + height - 30, width - 28, 1, 0, 0, HOL_RULE);
+        rg_gui_copy_buffer(x + 14, y + height - 26, 18, 18, 36, hol_button_a, false);
+        rg_gui_copy_buffer(x + width - 100, y + height - 26, 18, 18, 36, hol_button_b, false);
+        rg_gui_draw_text(x + 34, y + height - 23, 92, "SELECIONAR", HOL_INK, HOL_PAPER, RG_TEXT_ALIGN_LEFT);
+        rg_gui_draw_text(x + width - 80, y + height - 23, 66, "VOLTAR", HOL_INK, HOL_PAPER, RG_TEXT_ALIGN_LEFT);
+    }
+
+    // Scroll arrows: erase a stale one before the rows (the down arrow overlaps the last row on some
+    // layouts, so the rows must be painted after the erase and the arrow after the rows).
+    rg_gui_draw_text(x + width - 24, y + 48, 12, first > 0 ? "^" : " ", HOL_ACCENT,
+                     HOL_PAPER, RG_TEXT_ALIGN_CENTER);
+    if (rows_only && first + rows >= count)
+        rg_gui_draw_text(x + width - 24, y + height - 46, 12, " ", HOL_ACCENT,
+                         HOL_PAPER, RG_TEXT_ALIGN_CENTER);
+
+    for (int row = 0; row < rows && first + row < count; ++row)
+    {
+        int index = visible[first + row];
+        draw_hol_row(x, width, y + 60 + row * 18, &options[index], index == sel);
+    }
+    if (first + rows < count)
+        rg_gui_draw_text(x + width - 24, y + height - 46, 12, "v", HOL_ACCENT,
+                         HOL_PAPER, RG_TEXT_ALIGN_CENTER);
+
+    hol_dialog_cache.title = title;
+    hol_dialog_cache.options = options;
+    hol_dialog_cache.options_count = options_count;
+    hol_dialog_cache.visible_count = count;
+    hol_dialog_cache.font_index = gui.font_index;
+    hol_dialog_cache.write_seq = rg_display_get_write_seq();
+    hol_dialog_cache.valid = !gui.screen_buffer;
+    return (rg_rect_t){x, y, width, height};
+}
+
 rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, size_t options_count, int sel) // const rg_rect_t *rect,
 {
     RG_ASSERT_ARG(options || options_count == 0);
+
+    if (hol_main_dialog(title))
+        return rg_gui_draw_hol_dialog(title, options, options_count, sel);
+
+    // On Hands On Lab every remaining dialog (alerts, confirmations, sub-menus, file pickers...)
+    // uses the same paper/ink look as the main modals, whatever theme is selected.
+    bool hol = hol_target();
+    bool hol_properties = hol && title && strcmp(title, "PROPRIEDADES") == 0;
+    rg_color_t box_bg = hol ? HOL_PAPER : gui.style.box_background;
+    rg_color_t box_fg = hol ? HOL_INK : gui.style.box_header;
+    rg_color_t box_border = hol ? HOL_RULE : gui.style.box_border;
+    rg_color_t selected_bg = hol ? HOL_WHITE : 0;
+    rg_color_t accent = hol ? HOL_ACCENT : gui.style.scrollbar;
 
     const int sep_width = TEXT_RECT(": ", 0).width;
     const int font_height = gui.font_height;
@@ -726,6 +898,8 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, 
         inner_width = RG_MAX(inner_width, col1_width + col2_width + sep_width);
 
     inner_width = RG_MIN(inner_width, max_box_width);
+    if (hol_properties)
+        inner_width = RG_MAX(inner_width, 210);
     col2_width = inner_width - col1_width - sep_width;
     box_width += inner_width + row_padding_x * 2;
     box_height = RG_MIN(box_height, max_box_height);
@@ -738,8 +912,10 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, 
     if (title)
     {
         int width = inner_width + row_padding_x * 2;
-        rg_gui_draw_text(x, y, width, title, gui.style.box_header, gui.style.box_background, RG_TEXT_ALIGN_CENTER);
-        rg_gui_draw_rect(x, y + font_height, width, 6, 0, 0, gui.style.box_background);
+        rg_gui_draw_text(x, y, width, title, box_fg, box_bg, RG_TEXT_ALIGN_CENTER);
+        rg_gui_draw_rect(x, y + font_height, width, 6, 0, 0, box_bg);
+        if (hol)
+            rg_gui_draw_rect(x + row_padding_x, y + font_height + 3, inner_width, 1, 0, 0, box_border);
         y += font_height + 6;
     }
 
@@ -767,15 +943,15 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, 
         int height = 8;
 
         if (options[i].flags == RG_DIALOG_FLAG_NORMAL)
-            color = gui.style.item_standard;
+            color = hol ? HOL_INK : gui.style.item_standard;
         else if (options[i].flags == RG_DIALOG_FLAG_MESSAGE)
-            color = gui.style.item_message;
+            color = hol ? HOL_MUTED : gui.style.item_message;
         else
-            color = gui.style.item_disabled;
+            color = hol ? HOL_MUTED : gui.style.item_disabled;
 
         bool highlight = (options[i].flags & RG_DIALOG_FLAG_MODE_MASK) != RG_DIALOG_FLAG_SKIP && i == sel;
-        fg = highlight ? gui.style.box_background : color;
-        bg = highlight ? color : gui.style.box_background;
+        fg = hol ? color : (highlight ? box_bg : color);
+        bg = hol ? (highlight ? selected_bg : box_bg) : (highlight ? color : box_bg);
 
         if (y + row_height[i] >= box_y + box_height)
             break;
@@ -806,18 +982,20 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, 
         rg_gui_draw_rect(xx + inner_width, yy, row_padding_x, height, 0, 0, bg);
         rg_gui_draw_rect(x, y, inner_width + row_padding_x * 2, row_padding_y, 0, 0, bg);
         rg_gui_draw_rect(x, yy + height, inner_width + row_padding_x * 2, row_padding_y, 0, 0, bg);
+        if (hol && highlight)
+            rg_gui_draw_rect(x + 1, yy, 3, height, 0, 0, accent);
 
         y += height + row_padding_y * 2;
     }
 
     if (y < (box_y + box_height))
     {
-        rg_gui_draw_rect(box_x, y, box_width, (box_y + box_height) - y, 0, 0, gui.style.box_background);
+        rg_gui_draw_rect(box_x, y, box_width, (box_y + box_height) - y, 0, 0, box_bg);
     }
 
     // Draw box border
-    rg_gui_draw_rect(box_x, box_y, box_width, box_height, box_padding, gui.style.box_background, C_NONE);
-    rg_gui_draw_rect(box_x - 1, box_y - 1, box_width + 2, box_height + 2, 1, gui.style.box_border, C_NONE);
+    rg_gui_draw_rect(box_x, box_y, box_width, box_height, box_padding, box_bg, C_NONE);
+    rg_gui_draw_rect(box_x - 1, box_y - 1, box_width + 2, box_height + 2, 1, box_border, C_NONE);
 
     // Draw box shadow
     // rg_gui_draw_rect(box_x + box_width + 4, box_y + box_height, box_width, 4, 0, C_NONE, gui.style.shadow); // Bottom
@@ -828,17 +1006,17 @@ rg_rect_t rg_gui_draw_dialog(const char *title, const rg_gui_option_t *options, 
     {
         int x = box_x + box_width - 10;
         int y = box_y + box_padding + 2;
-        rg_gui_draw_rect(x + 0, y - 0, 6, 2, 0, 0, gui.style.scrollbar);
-        rg_gui_draw_rect(x + 1, y - 2, 4, 2, 0, 0, gui.style.scrollbar);
-        rg_gui_draw_rect(x + 2, y - 4, 2, 2, 0, 0, gui.style.scrollbar);
+        rg_gui_draw_rect(x + 0, y - 0, 6, 2, 0, 0, accent);
+        rg_gui_draw_rect(x + 1, y - 2, 4, 2, 0, 0, accent);
+        rg_gui_draw_rect(x + 2, y - 4, 2, 2, 0, 0, accent);
     }
     if (list_end_i + 1 < options_count)
     {
         int x = box_x + box_width - 10;
         int y = box_y + box_height - 6;
-        rg_gui_draw_rect(x + 0, y - 4, 6, 2, 0, 0, gui.style.scrollbar);
-        rg_gui_draw_rect(x + 1, y - 2, 4, 2, 0, 0, gui.style.scrollbar);
-        rg_gui_draw_rect(x + 2, y - 0, 2, 2, 0, 0, gui.style.scrollbar);
+        rg_gui_draw_rect(x + 0, y - 4, 6, 2, 0, 0, accent);
+        rg_gui_draw_rect(x + 1, y - 2, 4, 2, 0, 0, accent);
+        rg_gui_draw_rect(x + 2, y - 0, 2, 2, 0, 0, accent);
     }
 
     return (rg_rect_t){box_x, box_y, box_width, box_height};
@@ -908,6 +1086,11 @@ intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, 
     int sel = RG_MIN(RG_MAX(0, selected_index), options_count - 1);
     int sel_old = -1;
 
+    if (strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0)
+    {
+        rg_display_set_dimmed(true);
+        rg_display_force_redraw();
+    }
     rg_gui_draw_status_bars();
     rg_gui_draw_dialog(title, options, options_count, sel);
     rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
@@ -1006,6 +1189,8 @@ intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, 
     }
 
     rg_input_wait_for_key(joystick, false, 1000);
+    if (strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0)
+        rg_display_set_dimmed(false);
     rg_display_force_redraw();
     // free(shadow_options);
     free(shadow_text_buffer);
@@ -2082,7 +2267,7 @@ void rg_gui_options_menu(void)
 
     rg_audio_set_mute(true);
 
-    rg_gui_dialog(_("Options"), options, 0);
+    rg_gui_dialog(strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0 ? "OPÇÕES" : _("Options"), options, 0);
     rg_settings_commit();
 
     rg_audio_set_mute(false);
@@ -2255,7 +2440,8 @@ static rg_gui_event_t slot_select_cb(rg_gui_option_t *option, rg_gui_event_t eve
     if (event == RG_DIALOG_FOCUS_GAINED)
     {
         rg_image_t *preview = NULL;
-        rg_color_t color = C_BLUE;
+        bool hol = strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0;
+        rg_color_t color = hol ? 0xBAE4 : C_BLUE;
         size_t margin = 0; // TEXT_RECT("ABC", 0).height;
         size_t border = 3;
         char buffer[100];
@@ -2270,12 +2456,21 @@ static rg_gui_event_t slot_select_cb(rg_gui_option_t *option, rg_gui_event_t eve
         else
         {
             snprintf(buffer, sizeof(buffer), "Slot %d is empty", slot->id);
-            color = C_RED;
+            color = hol ? 0xBAE4 : C_RED;
         }
-        rg_gui_draw_image(0, margin, gui.screen_width, gui.screen_height - margin * 2, true, preview);
+        if (hol && !preview)
+            rg_gui_draw_rect(0, margin, gui.screen_width, gui.screen_height - margin * 2,
+                             0, 0, 0xF79D);
+        else
+            rg_gui_draw_image(0, margin, gui.screen_width, gui.screen_height - margin * 2, true, preview);
         rg_gui_draw_rect(0, margin, gui.screen_width, gui.screen_height - margin * 2, border, color, C_NONE);
-        rg_gui_draw_rect(border, margin + border, gui.screen_width - border * 2, gui.font_height * 2 + 6, 0, C_BLACK, C_BLACK);
-        rg_gui_draw_text(border + 60, margin + border + 5, gui.screen_width - border * 2 - 120, buffer, C_WHITE, C_BLACK, RG_TEXT_ALIGN_CENTER|RG_TEXT_BIGGER|RG_TEXT_NO_PADDING);
+        rg_color_t header_bg = hol ? 0xF79D : C_BLACK;
+        rg_gui_draw_rect(border, margin + border, gui.screen_width - border * 2,
+                         gui.font_height * 2 + 6, 0, header_bg, header_bg);
+        rg_gui_draw_text(border + 60, margin + border + 5,
+                         gui.screen_width - border * 2 - 120, buffer,
+                         hol ? 0x2187 : C_WHITE, header_bg,
+                         RG_TEXT_ALIGN_CENTER|RG_TEXT_BIGGER|RG_TEXT_NO_PADDING);
         rg_surface_free(preview);
     }
     else if (event == RG_DIALOG_ENTER)
@@ -2297,7 +2492,15 @@ int rg_gui_savestate_menu(const char *title, const char *rom_path)
         RG_DIALOG_END
     };
 
-    intptr_t ret = rg_gui_dialog(title, choices, savestates->lastused ? savestates->lastused->id : 0);
+    const char *dialog_title = title;
+    if (strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0)
+    {
+        if (strcmp(title, _("Resume")) == 0) dialog_title = "RETOMAR";
+        else if (strcmp(title, _("Save")) == 0) dialog_title = "SALVAR";
+        else if (strcmp(title, _("Load")) == 0) dialog_title = "CARREGAR";
+        else if (strcmp(title, _("Delete save?")) == 0) dialog_title = "APAGAR SAVE";
+    }
+    intptr_t ret = rg_gui_dialog(dialog_title, choices, savestates->lastused ? savestates->lastused->id : 0);
     int slot = (ret == RG_DIALOG_CANCELLED) ? -1 : ((rg_emu_slot_t *)ret)->id;
     free(savestates);
     return slot;
@@ -2324,7 +2527,7 @@ void rg_gui_game_menu(void)
 
     rg_audio_set_mute(true);
 
-    sel = rg_gui_dialog("Retro-Go", choices, 0);
+    sel = rg_gui_dialog(strcmp(RG_TARGET_NAME, "HANDS-ON-LAB") == 0 ? "MENU" : "Retro-Go", choices, 0);
 
     if (sel == 3000)
     {

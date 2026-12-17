@@ -128,9 +128,9 @@ static void *stateBuffer = NULL;
 
 static const char *SETTING_SOUND_EMULATION = "sound";
 static const char *SETTING_SAVESRAM = "SaveSRAM";
-static const char *SETTING_PROFILE = "Profile";
+static const char *SETTING_PROFILE = "ProfileDyn";
 static const char *SETTING_AUDIO_SYNC = "AudioSync";
-static const char *SETTING_FRAMESKIP = "Frameskip";
+static const char *SETTING_FRAMESKIP = "FrameskipDyn";
 
 // -1 = leave rg_system_tick()'s automatic frameskip alone, 0..5 = pin it.
 //
@@ -143,7 +143,9 @@ static const char *SETTING_FRAMESKIP = "Frameskip";
 //
 // Pinning it is what makes the rendering cost separable: per-frame cost is
 // E + R/(N+1), so the same scene at two known values of N gives E and R.
-static int forcedFrameskip = -1;
+// Own settings keys and defaults for the dynarec test build: frameskip 0 and the
+// log on, whatever the interpreter build saved on the card.
+static int forcedFrameskip = 0;
 
 // Performance log, same idea as the a26 core's a26-perfil.txt: one line every
 // PROFILE_FRAMES frames with where the time actually went. Reading SPEED% off

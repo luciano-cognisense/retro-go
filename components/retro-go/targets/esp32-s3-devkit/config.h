@@ -5,7 +5,7 @@
  * Diferenças em relação a ele:                                             *
  *   - gamepad em 10 GPIOs em vez de D-pad em ADC                           *
  *   - combos virtuais para MENU e OPTION                                   *
- *   - armazenamento na partição `vfs` interna (o kit não tem cartão SD)     *
+ *   - módulo SD e armazenamento interno na partição `vfs`                 *
  *   - updater desligado (as releases do ducalex não servem para este kit)   *
  ****************************************************************************/
 #define RG_TARGET_NAME             "HANDS-ON-LAB"
@@ -31,11 +31,8 @@
 /****************************************************************************
  * Storage                                                                  *
  *                                                                          *
- * O rg_storage tenta o cartão SD primeiro e cai para a partição de flash    *
- * se ele não montar. O kit não tem slot de SD, mas o firmware de referência *
- * (v1a) foi compilado com o bloco SDSPI ativo — mantido aqui por paridade.  *
- * Comentar as quatro linhas de SDSPI economiza tempo de boot e libera os    *
- * GPIOs 9/10/11/13, mas é mudança de comportamento: testar antes.           *
+ * O kit tem módulo SD. O cartão pode não acompanhar o produto.            *
+ * Se o cartão não montar, a flash interna permite o uso sem cartão.       *
  ****************************************************************************/
 #define RG_STORAGE_ROOT             "/sd"
 #define RG_STORAGE_FLASH_PARTITION  "vfs"
@@ -121,11 +118,11 @@
     {RG_KEY_Y,      .num = GPIO_NUM_18, .pullup = 1, .level = 0},\
     {RG_KEY_X,      .num = GPIO_NUM_8,  .pullup = 1, .level = 0},\
     {RG_KEY_A,      .num = GPIO_NUM_14, .pullup = 1, .level = 0},\
-    {RG_KEY_B,      .num = GPIO_NUM_19, .pullup = 1, .level = 0},\
-    {RG_KEY_UP,     .num = GPIO_NUM_20, .pullup = 1, .level = 0},\
+    {RG_KEY_B,      .num = GPIO_NUM_15, .pullup = 1, .level = 0},\
+    {RG_KEY_UP,     .num = GPIO_NUM_7,  .pullup = 1, .level = 0},\
     {RG_KEY_RIGHT,  .num = GPIO_NUM_21, .pullup = 1, .level = 0},\
-    {RG_KEY_DOWN,   .num = GPIO_NUM_45, .pullup = 1, .level = 0},\
-    {RG_KEY_LEFT,   .num = GPIO_NUM_46, .pullup = 1, .level = 0},\
+    {RG_KEY_DOWN,   .num = GPIO_NUM_6,  .pullup = 1, .level = 0},\
+    {RG_KEY_LEFT,   .num = GPIO_NUM_4,  .pullup = 1, .level = 0},\
 }
 
 // O kit não tem botões dedicados de MENU e OPTION — eles saem de combos.
@@ -138,7 +135,7 @@
 
 
 /****************************************************************************
- * Battery — 18650 via divisor no ADC1 canal 3                              *
+ * Battery — 18650 via divisor no ADC1 canal 4 (GPIO5)                     *
  ****************************************************************************/
 #define RG_BATTERY_DRIVER           1
 #define RG_BATTERY_ADC_UNIT         ADC_UNIT_1

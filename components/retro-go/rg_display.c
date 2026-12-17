@@ -26,6 +26,10 @@ static rg_display_t display;
 static int16_t map_viewport_to_source_x[RG_SCREEN_WIDTH + 1];
 static int16_t map_viewport_to_source_y[RG_SCREEN_HEIGHT + 1];
 static uint32_t screen_line_checksum[RG_SCREEN_HEIGHT + 1];
+static bool display_dimmed;
+// Bumped by every path that changes LCD contents, so overlays (dialogs) can tell
+// whether what they last drew is still on screen.
+static volatile uint32_t display_write_seq;
 
 #define LINE_IS_REPEATED(Y) (map_viewport_to_source_y[(Y)] == map_viewport_to_source_y[(Y) - 1])
 // This is to avoid flooring a number that is approximated to .9999999 and be explicit about it
@@ -115,6 +119,21 @@ static inline unsigned blend_pixels(unsigned a, unsigned b)
 #endif
     // This is my attempt at averaging two 565BE values without swapping bytes (3x the speed of the code above)
     // return (((a ^ b) & 0b1101111011110110U) >> 1) + (a & b);
+}
+
+static inline uint16_t dim_pixel(uint16_t color)
+{
+#if RG_SCREEN_PIXEL_FORMAT == 0 /* 565_BE */
+    color = (color << 8) | (color >> 8);
+#endif
+    unsigned r = ((color >> 11) & 31) * 3 / 4;
+    unsigned g = ((color >> 5) & 63) * 3 / 4;
+    unsigned b = (color & 31) * 3 / 4;
+    color = (r << 11) | (g << 5) | b;
+#if RG_SCREEN_PIXEL_FORMAT == 0 /* 565_BE */
+    color = (color << 8) | (color >> 8);
+#endif
+    return color;
 }
 
 static inline void write_update(const rg_surface_t *update)
@@ -270,6 +289,12 @@ static inline void write_update(const rg_surface_t *update)
                     }
                 }
             }
+        }
+
+        if (display_dimmed && need_update)
+        {
+            for (int i = 0; i < lines_to_copy * draw_width; ++i)
+                line_buffer[i] = dim_pixel(line_buffer[i]);
         }
 
 #if LCD_ACCESS_MODE == 0
@@ -431,6 +456,17 @@ static void display_task(void *arg)
     }
 }
 
+void rg_display_set_dimmed(bool dimmed)
+{
+    if (display_dimmed == dimmed)
+        return;
+
+    while (rg_display_is_busy())
+        rg_task_yield();
+    display_dimmed = dimmed;
+    memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
+}
+
 void rg_display_force_redraw(void)
 {
     display.changed = true;
@@ -444,6 +480,11 @@ void rg_display_force_redraw(void)
 const rg_display_t *rg_display_get_info(void)
 {
     return &display;
+}
+
+uint32_t rg_display_get_write_seq(void)
+{
+    return display_write_seq;
 }
 
 rg_display_counters_t rg_display_get_counters(void)
@@ -554,6 +595,7 @@ void rg_display_submit(const rg_surface_t *update, uint32_t flags)
     if (!update || !update->data)
         return;
 
+    display_write_seq++;
     DISPLAY_ACTIVITY_SUBMITTED();
     rg_task_send(display_task_queue, &(rg_task_msg_t){.dataPtr = update}, -1);
 
@@ -583,6 +625,8 @@ void rg_display_sync(void)
 void rg_display_write_rect(int left, int top, int width, int height, int stride, const uint16_t *buffer, uint32_t flags)
 {
     RG_ASSERT_ARG(buffer);
+
+    display_write_seq++;
 
     // calc stride before clipping width
     stride = RG_MAX(stride, width * 2);
@@ -657,6 +701,7 @@ void rg_display_write_rect(int left, int top, int width, int height, int stride,
 
 void rg_display_clear_rect(int left, int top, int width, int height, uint16_t color_le)
 {
+    display_write_seq++;
     const int screen_left = display.screen.margins.left + left;
     const int screen_top = display.screen.margins.top + top;
 #if RG_SCREEN_PIXEL_FORMAT == 0 /* 565_BE */
