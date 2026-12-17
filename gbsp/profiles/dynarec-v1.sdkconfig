@@ -1,6 +1,6 @@
 # gbsp experimental profile dynarec-v1 (complete sdkconfig for the gbsp app only).
 #
-# Performance profile v12 with the interpreter options and the render_async
+# Performance profile v13 with the interpreter options and the render_async
 # worker off (the dynarec brings its own core-1 renderer), memory protection
 # off (translated code runs from writable memory) and a 16 KB main stack.
 #
@@ -1792,6 +1792,7 @@ CONFIG_WL_SECTOR_SIZE=4096
 CONFIG_RG_DISPLAY_ACTIVITY=y
 # CONFIG_RG_AUDIO_I2S_TELEMETRY is not set
 CONFIG_RG_AUDIO_I2S_LIVE_RATE=y
+CONFIG_RG_AUDIO_I2S_AUTO_CLEAR=y
 # end of Retro-Go
 
 #
@@ -1821,6 +1822,7 @@ CONFIG_GBSP_AUDIO_CLOCK_COMP=y
 # CONFIG_GBSP_WAITSTATE_COMMON_BASE is not set
 # CONFIG_GBSP_AUDIO_TRANSITION_STATS is not set
 CONFIG_GBSP_AUDIO_LIVE_RATE=y
+CONFIG_GBSP_AUDIO_UNDERRUN_SILENCE=y
 # end of gpSP experiments
 # end of Component config
 
