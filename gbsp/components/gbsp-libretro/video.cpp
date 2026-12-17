@@ -2450,7 +2450,7 @@ static inline void render_next(void)
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
-extern "C" { int gbsp_render_core1; }
+extern "C" { int gbsp_render_core1; void gbsp_render_wait(void); }
 static TaskHandle_t rtask;
 
 static void render_task(void *arg)
@@ -2501,6 +2501,15 @@ extern "C" void gbsp_render_start(void)
   /* above retro-go's display task (6) on core 1, so core 0 rarely waits */
   if (xTaskCreatePinnedToCore(render_task, "gba_render", 6144, NULL, GBSP_RENDER_PRIO, &rtask, 1) == pdPASS)
     gbsp_render_core1 = 1;
+}
+/* core 0, on the way out: nothing of ours runs on core 1 after this */
+extern "C" void gbsp_render_stop(void)
+{
+  if (!gbsp_render_core1)
+    return;
+  gbsp_render_wait();
+  gbsp_render_core1 = 0;
+  vTaskSuspend(rtask);
 }
 
 #ifdef GBAPROF

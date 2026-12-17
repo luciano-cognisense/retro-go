@@ -1,5 +1,6 @@
 #include <rg_system.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -24,6 +25,7 @@ extern int xt_recycles;        // translation caches emptied because they filled
 extern int xt_give_up;         // the game rewrites its own code nonstop: interpret it
 extern int gbsp_render_core1;  // line renderer running on core 1 (video.cpp)
 void gbsp_render_start(void);
+void gbsp_render_stop(void);
 void gbsp_rvram_alloc(void);
 static xj_exec_t jitCache;
 int dynarec_enable = 1; // savestate.c: flush the translations after a load
@@ -591,8 +593,19 @@ void netpacket_send(uint16_t client_id, const void *buf, size_t len)
 
 static bool screenshot_handler(const char *filename, int width, int height)
 {
+    // The ROM cache leaves ~200KB of PSRAM free and the PNG encoder alone asks
+    // for a 256KB hash table, so the thumbnails always failed (lodepng error 83).
+    // Nobody needs the save state buffer while a picture is written: lend it.
+    const bool lent = stateBuffer != NULL;
+    free(stateBuffer);
+    stateBuffer = NULL;
     // currentUpdate is the one being drawn; the other is the last one shown
-    return rg_surface_save_image_file(updates[currentUpdate == updates[0] ? 1 : 0], filename, width, height);
+    const bool ok = rg_surface_save_image_file(updates[currentUpdate == updates[0] ? 1 : 0], filename, width, height);
+    if (lent && !(stateBuffer = rg_alloc(GBA_STATE_MEM_SIZE, MEM_SLOW | MEM_NOPANIC)))
+        RG_LOGE("Could not take the save state buffer back!");
+    RG_LOGI("screenshot %s, state buffer %p, heap %s", ok ? "ok" : "failed", stateBuffer,
+            heap_caps_check_integrity_all(true) ? "ok" : "CORRUPTED");
+    return ok;
 }
 
 // Start a clean window. rtcStart is taken HERE rather than on the first frame of
@@ -897,6 +910,21 @@ static bool reset_handler(bool hard)
     return true;
 }
 
+// Leaving the game ends in a chip reset anyway, and every file is closed by now.
+// Go straight to it instead of letting rg_system.c take the I2S, SD and LCD
+// drivers apart one by one while tasks of the other core still use them.
+static void restart_now(void)
+{
+    rg_audio_set_mute(true);
+    for (int i = 0; i < 50 && rg_display_is_active(); ++i)
+        rg_task_delay(10);
+    rg_input_wait_for_key(RG_KEY_ALL, false, 5000); // boot looks at held buttons
+    RG_LOGI("leaving: core 1 off, then reset");
+    gbsp_render_stop();
+    rg_task_delay(60); // last LCD transfers (a full screen is 30ms)
+    esp_restart();
+}
+
 static void event_handler(int event, void *arg)
 {
     if (event == RG_EVENT_REDRAW)
@@ -911,6 +939,7 @@ static void event_handler(int event, void *arg)
         if (gamepak_backup_dirty)
             sram_save();
         profile_flush();
+        restart_now();
     }
 }
 
