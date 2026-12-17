@@ -381,5 +381,6 @@ github.com/mitcha972/ESPGBA at 02be400. GPLv2, as gpSP.
   (it used to panic), palette writes use the same colours as the interpreter,
   and SRAM dirty counting, save states, ROM cache and audio are ours.
 - ROM second chance has no effect here: translated code does not mark pages.
+- The framebuffer is forced into PSRAM so the 16 KB SD bounce buffer fits.
 - `tests/dynarec-qemu`: the core on an emulated ESP32-S3, interpreter against
   dynarec. Guest timing differs between the two, so compare results, not cycles.

@@ -1091,7 +1091,11 @@ void app_main(void)
     if (!rg_storage_mkdir(rg_dirname(sramFile)))
         RG_LOGE("Unable to create SRAM folder...");
 
-    updates[0] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_FAST);
+    // PSRAM on purpose. The interpreter build ended up there anyway (no 77KB
+    // internal block); here one exists, and taking it leaves nothing contiguous
+    // for the 16KB SD bounce buffer, which then silently falls back to reads
+    // that are ~3x slower per ROM page.
+    updates[0] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_SLOW);
     updates[0]->height = GBA_SCREEN_HEIGHT;
     // updates[1] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_FAST);
     // updates[1]->height = GBA_SCREEN_HEIGHT;
