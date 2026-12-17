@@ -2,6 +2,7 @@
 #include <esp_heap_caps.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 
 #include "../components/gbsp-libretro/common.h"
 #include "../components/gbsp-libretro/memmap.h"
@@ -19,6 +20,7 @@
 // Xtensa dynarec (components/gbsp-libretro/xtensa). Translated code lives in
 // PSRAM and is fetched through a second, executable mapping of the same pages.
 extern u32 xt_exec_delta;      // instruction address - data address
+extern int xt_recycles;        // translation caches emptied because they filled up
 extern int xt_give_up;         // the game rewrites its own code nonstop: interpret it
 extern int gbsp_render_core1;  // line renderer running on core 1 (video.cpp)
 void gbsp_render_start(void);
@@ -589,7 +591,8 @@ void netpacket_send(uint16_t client_id, const void *buf, size_t len)
 
 static bool screenshot_handler(const char *filename, int width, int height)
 {
-    return rg_surface_save_image_file(currentUpdate, filename, width, height);
+    // currentUpdate is the one being drawn; the other is the last one shown
+    return rg_surface_save_image_file(updates[currentUpdate == updates[0] ? 1 : 0], filename, width, height);
 }
 
 // Start a clean window. rtcStart is taken HERE rather than on the first frame of
@@ -615,6 +618,8 @@ static void profile_reset_window(void)
     lastDisplayBusy = rg_display_get_counters().busyTime;
 }
 
+static int profileErrors = 0, profileErrno = 0; // log writes lost so far, and why
+
 static void profile_flush(void)
 {
     if (profile.frames < 1)
@@ -638,7 +643,9 @@ static void profile_flush(void)
     if (!fp)
     {
         RG_LOGE("Could not open the profile log (%s)", PROFILE_FILE);
-        profile.frames = 0; // don't retry every 300 frames
+        profileErrors++;
+        profileErrno = errno;
+        profile_reset_window(); // all of it: frames alone merged windows
         return;
     }
     // (window reset happens at the end, via profile_reset_window)
@@ -718,7 +725,7 @@ static void profile_flush(void)
                 " | video %d | audio %d (preparo %d | envio %d) | display %d | total %d us"
                 " | residual_janela %d us"
                 " | %d qps | clk %d.%02d | vel %d%% | ocupado %d%%"
-                " | dac %dHz (cap %d, %d trocas)" AUDIO_CLOCK_FMT " | %d chamadas de scanline\n",
+                " | dac %dHz (cap %d, %d trocas)" AUDIO_CLOCK_FMT " | %d chamadas de scanline | jit rom %dKB ram %dKB recicl %d interp %d | log_erros %d (errno %d)\n",
             n, profile.drawn, n - profile.drawn,
             rg_system_get_overclock(), mhz, skipShown, forcedFrameskip >= 0 ? "f" : "",
             (int)(profile.input * perFrame), (int)(profile.emu * perFrame),
@@ -733,7 +740,10 @@ static void profile_flush(void)
             (int)(clk + 0.005), (int)((clk + 0.005 - (int)(clk + 0.005)) * 100),
             (int)(stats.speedPercent + 0.5f), (int)(stats.busyPercent + 0.5f),
             audioRate, audioCapability, profile.audioRateChanges AUDIO_CLOCK_ARG,
-            (int)gbsp_scanline_count);
+            (int)gbsp_scanline_count,
+            (int)((rom_translation_ptr - rom_translation_cache) / 1024),
+            (int)((ram_translation_ptr - ram_translation_cache) / 1024),
+            xt_recycles, xt_give_up, profileErrors, profileErrno);
 
     gbsp_memory_profile_write(fp, (unsigned)n);
 #if GBSP_AUDIO_TRANSITION_STATS
@@ -891,7 +901,7 @@ static void event_handler(int event, void *arg)
 {
     if (event == RG_EVENT_REDRAW)
     {
-        rg_display_submit(currentUpdate, 0);
+        rg_display_submit(updates[currentUpdate == updates[0] ? 1 : 0], 0);
     }
     else if (event == RG_EVENT_SHUTDOWN)
     {
@@ -1099,8 +1109,8 @@ void app_main(void)
     // that are ~3x slower per ROM page.
     updates[0] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_SLOW);
     updates[0]->height = GBA_SCREEN_HEIGHT;
-    // updates[1] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_FAST);
-    // updates[1]->height = GBA_SCREEN_HEIGHT;
+    updates[1] = rg_surface_create(GBA_SCREEN_WIDTH, GBA_SCREEN_HEIGHT + 1, RG_PIXEL_565_LE, MEM_SLOW);
+    updates[1]->height = GBA_SCREEN_HEIGHT;
     currentUpdate = updates[0];
 
     gba_screen_pixels = currentUpdate->data;
@@ -1210,9 +1220,20 @@ void app_main(void)
         // RG_TIMER_LAP("execute_arm");
         const int64_t afterEmu = rg_system_timer();
 
+        // Never wait for the LCD. A full 320x212 frame takes ~27ms on the 40MHz
+        // SPI bus, more than the 16.7ms of a GBA frame, so a scrolling scene used
+        // to block here and slow the GAME (and its sound) to ~38fps. With two
+        // buffers the screen falls behind instead: a frame that is ready while
+        // the previous one is still on the bus is dropped.
         const bool drawnFrame = !skip_next_frame;
-        if (drawnFrame)
+        bool shownFrame = false;
+        if (drawnFrame && !rg_display_is_active())
+        {
             rg_display_submit(currentUpdate, 0);
+            currentUpdate = updates[currentUpdate == updates[0] ? 1 : 0];
+            gba_screen_pixels = currentUpdate->data;
+            shownFrame = true;
+        }
         const int64_t afterVideo = rg_system_timer();
 
         size_t frames_count = sound_read_samples((s16 *)mixbuffer, AUDIO_BUFFER_LENGTH);
@@ -1273,7 +1294,7 @@ void app_main(void)
             profile.audioPrepare += beforeSubmit - afterVideo;
             profile.audioSubmit += afterAudio - beforeSubmit;
             profile.total += afterAudio - startTime;
-            profile.drawn += drawnFrame ? 1 : 0;
+            profile.drawn += shownFrame ? 1 : 0;
             if (++profile.frames >= PROFILE_FRAMES)
                 profile_flush();
         }
@@ -1289,7 +1310,19 @@ void app_main(void)
         // Now the automatic frameskip is simply left alone and ignored while a
         // value is forced, rather than being fought with every frame.
         if (skip_next_frame == 0)
+        {
             skip_next_frame = (forcedFrameskip >= 0) ? forcedFrameskip : app->frameskip;
+            // Just sent a frame and the previous one took longer than a GBA frame
+            // to reach the panel: the next one would be dropped, so don't draw it.
+            const int64_t busy = rg_display_get_counters().busyTime;
+            static int64_t lastBusy;
+            if (shownFrame)
+            {
+                if (skip_next_frame == 0 && busy - lastBusy > 15500)
+                    skip_next_frame = 1;
+                lastBusy = busy;
+            }
+        }
         else if (skip_next_frame > 0)
             skip_next_frame--;
     }

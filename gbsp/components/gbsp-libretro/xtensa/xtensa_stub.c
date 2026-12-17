@@ -460,6 +460,7 @@ static u32 xt_exit(void) { return XT_EXEC(xt_exit_stub); }
    the whole console; leave translated code and let the frontend go on with the
    interpreter from the same PC instead. */
 extern int xt_give_up;
+int xt_recycles;
 static u32 xt_target(const u8 *p, u32 pc)
 {
   if (__builtin_expect(p != NULL && p != (const u8 *)~(uintptr_t)0, 1))
@@ -938,6 +939,7 @@ u32 execute_arm_translate(u32 cycles)
     xt_ram_rewind = 1;
     flush_dynarec_caches();
     xt_ram_rewind = 0;
+    xt_recycles++;
     printf("GBAJIT: recycled translation caches between frames\n");
   }
   /* no translated code runs here: the RAM cache can go back to its start
