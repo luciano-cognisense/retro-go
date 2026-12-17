@@ -551,8 +551,35 @@ void rg_gui_draw_image(int x_pos, int y_pos, int width, int height, bool resampl
     if (img && resample && (width && height) && (width != img->width || height != img->height))
     {
         rg_image_t *new_img = rg_surface_resize(img, width, height);
-        rg_gui_copy_buffer(x_pos, y_pos, width, height, new_img->width * 2, new_img->data, true);
-        rg_surface_free(new_img);
+        if (new_img)
+        {
+            rg_gui_copy_buffer(x_pos, y_pos, width, height, new_img->width * 2, new_img->data, true);
+            rg_surface_free(new_img);
+            return;
+        }
+        // A full screen image is 150KB, which an app that keeps its ROM in PSRAM
+        // (gbsp) does not have in one piece. Scale and draw it a few rows at a time.
+        const int rows = 8;
+        uint16_t *strip = img->format == RG_PIXEL_565_LE ? malloc(width * rows * 2) : NULL;
+        if (!strip)
+        {
+            rg_gui_draw_rect(x_pos, y_pos, width, height, 2, C_RED, C_BLACK);
+            return;
+        }
+        const int left = get_horizontal_position(x_pos, width);
+        const int top = get_vertical_position(y_pos, height);
+        for (int y = 0; y < height; y += rows)
+        {
+            const int count = RG_MIN(rows, height - y);
+            for (int i = 0; i < count; ++i)
+            {
+                const uint16_t *src = img->data + img->offset + ((y + i) * img->height / height) * img->stride;
+                for (int x = 0; x < width; ++x)
+                    strip[i * width + x] = src[x * img->width / width];
+            }
+            rg_gui_copy_buffer(left, top + y, width, count, width * 2, strip, true);
+        }
+        free(strip);
     }
     else if (img)
     {
